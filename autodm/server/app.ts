@@ -24,7 +24,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
   const now = opts.now ?? Date.now;
   const db = () => store.db;
 
-  const demoGw = new DemoGateway(store);
+  const demoGw = new DemoGateway(store, now);
   const liveGw = new LiveGateway(
     () => db().account?.accessToken,
     () => db().account?.igUserId,
@@ -236,7 +236,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
   api.post("/account/demo", (_req, res) => {
     store.reset({ ...emptyDB(), ...keepLibrary() });
     db().account = { connected: true, mode: "demo", ...DEMO_PROFILE, connectedAt: now() };
-    seedDemo(store);
+    seedDemo(store, now());
     res.json(publicAccount(db().account));
   });
 

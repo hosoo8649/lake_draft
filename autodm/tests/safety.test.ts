@@ -19,7 +19,7 @@ function setup() {
   const store = new Store(null);
   const ctx = createApp(store, { now });
   store.db.account = { connected: true, mode: "demo", ...DEMO_PROFILE, connectedAt: clock };
-  seedDemo(store);
+  seedDemo(store, clock);
   return { store, ...ctx };
 }
 

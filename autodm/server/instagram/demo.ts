@@ -14,7 +14,11 @@ export const DEMO_PROFILE: IGProfile = {
 /** 데모 모드: 인스타그램 대신 앱 안의 가상 계정·팬·DM함으로 동작 */
 export class DemoGateway implements Gateway {
   mode = "demo" as const;
-  constructor(private store: Store) {}
+  /** now: 앱과 같은 시계를 써요 (테스트에서 시간을 고정해도 7일 규칙이 맞게 동작) */
+  constructor(
+    private store: Store,
+    private now: () => number = Date.now,
+  ) {}
 
   private fan(userId: string): DemoFan | undefined {
     return this.store.db.demo.fans.find((f) => f.id === userId);
@@ -28,7 +32,7 @@ export class DemoGateway implements Gateway {
       id: uid("dm"),
       fanId,
       from: "business",
-      createdAt: Date.now(),
+      createdAt: this.now(),
       deliveryId: ctx.deliveryId,
     };
     if (msg.kind === "text") m.text = msg.text;
@@ -51,7 +55,7 @@ export class DemoGateway implements Gateway {
   async sendPrivateReply(commentId: string, msg: OutgoingMessage, ctx: SendContext): Promise<SendResult> {
     const c = this.store.db.comments.find((x) => x.id === commentId);
     if (!c) return { ok: false, error: "댓글을 찾을 수 없어요", retryable: false };
-    if (Date.now() - c.createdAt > 7 * DAY) return { ok: false, error: "7일이 지난 댓글에는 보낼 수 없어요", retryable: false };
+    if (this.now() - c.createdAt > 7 * DAY) return { ok: false, error: "7일이 지난 댓글에는 보낼 수 없어요", retryable: false };
     return this.deliver(c.userId, msg, ctx);
   }
 
@@ -60,7 +64,7 @@ export class DemoGateway implements Gateway {
   }
 
   async replyToComment(commentId: string, text: string): Promise<SendResult> {
-    this.store.db.demo.replies.push({ commentId, text, createdAt: Date.now() });
+    this.store.db.demo.replies.push({ commentId, text, createdAt: this.now() });
     return { ok: true };
   }
 
@@ -106,9 +110,8 @@ const SAMPLE_COMMENTS = [
   "와 너무 예뻐요", "구매 링크 부탁해요", "저도 링크요!", "이벤트 참여해요", "공구 알림 신청", "자료 주세요",
 ];
 
-export function seedDemo(store: Store): void {
+export function seedDemo(store: Store, now = Date.now()): void {
   const db = store.db;
-  const now = Date.now();
   db.demo = {
     fans: FAN_NAMES.map((username, i) => ({
       id: `fan_${i + 1}`,

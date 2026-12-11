@@ -16,7 +16,7 @@ function setup() {
   const store = new Store(null);
   const ctx = createApp(store, { now });
   store.db.account = { connected: true, mode: "demo", ...DEMO_PROFILE, connectedAt: clock };
-  seedDemo(store);
+  seedDemo(store, clock);
   return { store, ...ctx };
 }
 
@@ -513,7 +513,7 @@ describe("5차 검수: 워크플로", () => {
     const store = new Store(null);
     const ctx = createApp(store);
     store.db.account = { connected: true, mode: "demo", ...DEMO_PROFILE, connectedAt: Date.now() };
-    seedDemo(store);
+    seedDemo(store, clock);
     const server = ctx.app.listen(0, "127.0.0.1");
     await new Promise((r) => server.once("listening", r));
     const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

@@ -24,7 +24,7 @@ function setup(opts: { fail?: Error & { code?: string } } = {}) {
     },
   });
   store.db.account = { connected: true, mode: "live", ...DEMO_PROFILE, connectedAt: clock };
-  seedDemo(store);
+  seedDemo(store, clock);
   return { store, sent, ...ctx };
 }
 
