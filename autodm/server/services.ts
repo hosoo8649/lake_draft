@@ -1,14 +1,19 @@
 import { cloneDeep, defaultExtras, uid } from "../shared/factory";
+import { ICE_BREAKER_PREFIX } from "./engine/engine";
 import { CODE_ALPHABET, DAY, LIMITS, MAX_VARIANTS, MINUTE, isCodeFormat, normalizeCode } from "../shared/limits";
 import { BUILTIN_TEMPLATES } from "../shared/presets";
 import type {
   Automation,
   CommentReplySetting,
+  DMButton,
   DMContent,
   Draw,
   DrawWinner,
   Extras,
   LinkItem,
+  MessageRule,
+  MessageRuleType,
+  MessageRuleView,
   ReplySet,
   ReplyTone,
   SendMode,
@@ -20,10 +25,12 @@ import {
   glen,
   isValidUrl,
   keywordHit,
+  keywordKey,
   normalizeUrl,
   replyKey,
   validateDM,
   validateExtras,
+  validateMessage,
   validateReplyList,
   validateTrigger,
 } from "../shared/validation";
@@ -448,6 +455,118 @@ export class Services {
 
   deleteLink(id: string): void {
     this.db.links = this.db.links.filter((l) => l.id !== id);
+    this.store.changed();
+  }
+
+  /* ───────────── 메시지 자동 응답 ───────────── */
+
+  listRules(): MessageRuleView[] {
+    return this.db.messageRules.map((r) => {
+      const key = `mr:${r.id}`;
+      const old = archivedStats(this.db, key);
+      return {
+        ...r,
+        stats: {
+          sent: this.db.deliveries.filter((d) => d.automationId === key && d.status === "sent").length + old.sent,
+          clicks: this.db.clicks.filter((c) => c.automationId === key).length + old.clicks,
+        },
+      };
+    });
+  }
+
+  upsertRule(input: Partial<MessageRule> & { id?: string }): MessageRule {
+    const types: MessageRuleType[] = ["keyword", "storyReply", "storyMention", "iceBreaker"];
+    const prev = input.id ? this.db.messageRules.find((r) => r.id === input.id) : undefined;
+    if (input.id && !prev) throw new HttpError(404, "자동 응답을 찾을 수 없어요");
+    const type = (prev?.type ?? input.type) as MessageRuleType;
+    if (!types.includes(type)) throw new HttpError(400, "자동 응답 종류를 골라 주세요");
+    const enabled = typeof input.enabled === "boolean" ? input.enabled : (prev?.enabled ?? true);
+    const keywords = (Array.isArray(input.keywords) ? input.keywords : (prev?.keywords ?? []))
+      .map((k) => String(k ?? "").trim())
+      .filter(Boolean);
+    const question = String(input.question ?? prev?.question ?? "").trim();
+    const text = String(input.text ?? prev?.text ?? "");
+    const rawButtons: unknown[] = Array.isArray(input.buttons) ? input.buttons : (prev?.buttons ?? []);
+    const buttons: DMButton[] = rawButtons.slice(0, LIMITS.buttonsPerMessage + 1).map((x) => {
+      const b = (x ?? {}) as Partial<DMButton>;
+      return { id: String(b.id || uid("btn")), title: String(b.title ?? "").trim(), url: normalizeUrl(String(b.url ?? "").trim()) };
+    });
+
+    const errs: string[] = [];
+    if (type === "keyword" || (type === "storyReply" && keywords.length)) errs.push(...validateTrigger({ type: "keyword", keywords }));
+    if (type === "iceBreaker") {
+      if (!question) errs.push("질문을 넣어 주세요");
+      if (glen(question) > LIMITS.iceBreakerQuestion) errs.push(`질문은 ${LIMITS.iceBreakerQuestion}자까지예요`);
+      const others = this.db.messageRules.filter((r) => r.type === "iceBreaker" && r.enabled && r.id !== prev?.id);
+      if (enabled && others.length >= LIMITS.iceBreakers) errs.push(`대화 시작 질문은 ${LIMITS.iceBreakers}개까지 켤 수 있어요`);
+    }
+    if (!text.trim()) errs.push("보낼 DM 문구를 넣어 주세요");
+    errs.push(...validateMessage({ format: "text", text, buttons, cards: [] }, { allowCarousel: false, maxButtons: LIMITS.buttonsPerMessage, label: "" }));
+    // 같은 키워드가 다른 자동 응답에도 있으면 어느 쪽이 답할지 헷갈려요
+    if (enabled && keywords.length && (type === "keyword" || type === "storyReply")) {
+      const mine = new Set(keywords.map(keywordKey));
+      for (const r of this.db.messageRules)
+        if (r.id !== prev?.id && r.enabled && r.type === type)
+          for (const k of r.keywords) if (mine.has(keywordKey(k))) errs.push(`이미 다른 자동 응답에 있는 키워드예요: ${k}`);
+    }
+    if (type === "storyReply" && !keywords.length && enabled) {
+      const catchAll = this.db.messageRules.find((r) => r.type === "storyReply" && r.enabled && !r.keywords.length && r.id !== prev?.id);
+      if (catchAll) errs.push("키워드 없는(모든 답장) 스토리 답장 자동 응답은 하나만 켤 수 있어요");
+    }
+    if (errs.length) throw bad([...new Set(errs)]);
+
+    const now = this.now();
+    // 스토리 멘션 감사 DM은 하나만 둬요 (새로 만들면 기존 것을 바꿔요)
+    const existingMention = type === "storyMention" && !prev ? this.db.messageRules.find((r) => r.type === "storyMention") : undefined;
+    const base = prev ?? existingMention;
+    const rule: MessageRule = {
+      id: base?.id ?? uid("mr"),
+      type,
+      enabled,
+      keywords: type === "keyword" || type === "storyReply" ? keywords : [],
+      question: type === "iceBreaker" ? question : undefined,
+      text,
+      buttons,
+      createdAt: base?.createdAt ?? now,
+      updatedAt: now,
+    };
+    if (base) this.db.messageRules = this.db.messageRules.map((r) => (r.id === base.id ? rule : r));
+    else this.db.messageRules.push(rule);
+    this.store.changed();
+    if (type === "iceBreaker" || prev?.type === "iceBreaker") void this.syncIceBreakers();
+    return rule;
+  }
+
+  deleteRule(id: string): void {
+    const r = this.db.messageRules.find((x) => x.id === id);
+    if (!r) throw new HttpError(404, "자동 응답을 찾을 수 없어요");
+    this.db.messageRules = this.db.messageRules.filter((x) => x.id !== id);
+    this.store.changed();
+    if (r.type === "iceBreaker") void this.syncIceBreakers();
+  }
+
+  /** 켜 둔 대화 시작 질문을 인스타그램에 반영해요 (결과는 설정에 남겨 화면에 보여 줘요) */
+  async syncIceBreakers(): Promise<{ ok: boolean; error?: string }> {
+    const items = this.db.messageRules
+      .filter((r) => r.type === "iceBreaker" && r.enabled && r.question)
+      .slice(0, LIMITS.iceBreakers)
+      .map((r) => ({ question: r.question!, payload: `${ICE_BREAKER_PREFIX}${r.id}` }));
+    const r = await this.gateway().setIceBreakers(items).catch((e: Error) => ({ ok: false as const, error: e.message, retryable: false }));
+    this.db.settings.iceBreakerSync = { at: this.now(), ok: r.ok, error: r.ok ? undefined : r.error };
+    this.store.changed();
+    return r.ok ? { ok: true } : { ok: false, error: r.error };
+  }
+
+  /** 악성·스팸 댓글 자동 숨김 설정 */
+  setModeration(input: { enabled?: unknown; keywords?: unknown }): void {
+    const m = this.db.settings.moderation;
+    const keywords = Array.isArray(input.keywords) ? input.keywords.map((k) => String(k ?? "").trim()).filter(Boolean) : m.keywords;
+    const errs = keywords.length ? validateTrigger({ type: "keyword", keywords }) : [];
+    if (keywords.length > LIMITS.moderationKeywords) errs.push(`숨길 단어는 ${LIMITS.moderationKeywords}개까지 넣을 수 있어요`);
+    const enabled = typeof input.enabled === "boolean" ? input.enabled : m.enabled;
+    if (enabled && !keywords.length) errs.push("숨길 단어를 하나 이상 넣어 주세요");
+    if (errs.length) throw bad(errs);
+    this.db.settings.moderation = { enabled, keywords };
     this.store.changed();
   }
 

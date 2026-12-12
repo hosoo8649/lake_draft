@@ -12,6 +12,8 @@ import type {
   DeliveryKind,
   DeliveryLog,
   DeliveryOrigin,
+  HiddenComment,
+  MessageRule,
   DemoState,
   Draw,
   Id,
@@ -77,6 +79,10 @@ export interface DB {
   archive: Archive;
   /** 수신 거부한 팬 { 고유 번호: 거부한 시각 } — 보관 기간이 지나도 지우지 않아요 */
   optOuts: Record<Id, number>;
+  /** 메시지 자동 응답 (DM 키워드·스토리 답장·스토리 멘션·대화 시작 질문) */
+  messageRules: MessageRule[];
+  /** 자동으로 숨긴 댓글 (최근 50개) */
+  hiddenComments: HiddenComment[];
   /** Instagram 로그인 보안 확인 값 */
   oauthState?: string;
   /** "다른 계정으로 연동하기"로 시작한 로그인인지 */
@@ -114,15 +120,33 @@ export function emptyDB(): DB {
       retentionDays: DEFAULT_RETENTION_DAYS,
       risk: { signals: [] },
       alerts: { email: false, gmailUser: "", to: "" },
+      moderation: { enabled: false, keywords: [] },
     },
     contacts: {},
     broadcasts: [],
     archive: emptyArchive(),
     optOuts: {},
+    messageRules: [],
+    hiddenComments: [],
     demo: { fans: [], inbox: [], replies: [] },
     retiredCodes: [],
     recentReplies: {},
   };
+}
+
+/** 깨진 파일을 따로 보관해요 — 똑같은 깨진 파일이 이미 있으면 또 만들지 않아요 (계속 다시 켜져도 디스크가 차지 않게) */
+function keepCorrupt(file: string): string {
+  const dir = path.dirname(file);
+  const base = path.basename(file);
+  const now = fs.readFileSync(file);
+  for (const f of fs.readdirSync(dir)) {
+    if (!f.startsWith(`${base}.corrupt-`)) continue;
+    const p = path.join(dir, f);
+    if (fs.statSync(p).size === now.length && fs.readFileSync(p).equals(now)) return p;
+  }
+  const broken = `${file}.corrupt-${Date.now()}`;
+  fs.copyFileSync(file, broken);
+  return broken;
 }
 
 function restrict(file: string) {
@@ -151,6 +175,7 @@ export class Store {
       // 저장하다 꺼진 경우: 직전 백업이 있으면 그걸로 시작해요
       if (!fs.existsSync(bak)) return emptyDB();
       console.warn(`\n  ⚠ 데이터 파일이 없어 직전 백업(${bak})으로 시작해요.\n`);
+      this.lastBackup = Date.now();
       return this.parse(fs.readFileSync(bak, "utf8"));
     }
     restrict(file);
@@ -159,11 +184,13 @@ export class Store {
     } catch (e) {
       // 파일이 깨졌으면 따로 보관하고 직전 백업으로 시작해요. 백업도 없으면 빈 상태로 시작하지 않고 멈춰요
       // (빈 상태로 시작하면 연동이 조용히 끊긴 채로 덮어써져요)
-      const broken = `${file}.corrupt-${Date.now()}`;
-      fs.copyFileSync(file, broken);
+      const broken = keepCorrupt(file);
       if (fs.existsSync(bak)) {
         console.error(`\n  ⚠ 데이터 파일을 읽지 못했어요 (${(e as Error).message}). 원본은 ${broken}에 보관하고 직전 백업으로 시작해요.\n`);
-        return this.parse(fs.readFileSync(bak, "utf8"));
+        const db = this.parse(fs.readFileSync(bak, "utf8"));
+        // 첫 저장 때 깨진 파일이 백업을 덮어쓰지 않게 해요
+        this.lastBackup = Date.now();
+        return db;
       }
       throw new Error(`데이터 파일을 읽지 못했어요 (${(e as Error).message}). 원본을 ${broken}에 보관했어요. 파일을 고치거나 지운 뒤 다시 켜 주세요`);
     }
@@ -175,6 +202,7 @@ export class Store {
     const settings = { ...base.settings, ...parsed.settings };
     if (!settings.risk?.signals) settings.risk = { signals: [] };
     settings.alerts = { ...base.settings.alerts, ...settings.alerts };
+    settings.moderation = { ...base.settings.moderation, ...settings.moderation };
     return { ...base, ...parsed, settings };
   }
 

@@ -34,6 +34,8 @@ interface MessagingEvent {
     text?: string;
     is_echo?: boolean;
     attachments?: { type?: string; payload?: { url?: string; ig_post_media_id?: string; id?: string; reel_video_id?: string } }[];
+    /** 내 스토리에 답장한 메시지 */
+    reply_to?: { mid?: string; story?: { id?: string; url?: string } };
   };
   postback?: { mid?: string; title?: string; payload?: string };
   read?: { mid?: string; watermark?: number };
@@ -92,6 +94,8 @@ export async function dispatchWebhook(
       } else if (ev.message) {
         // 게시물·릴스 공유 (첨부 종류 이름이 바뀌어도 받도록 넓게 확인)
         const share = ev.message.attachments?.find((a) => ["share", "ig_post", "ig_reel", "reel"].includes(a.type ?? ""));
+        // 팬이 자기 스토리에서 나를 멘션하면 type "story_mention" 첨부로 와요
+        const storyMention = !!ev.message.attachments?.some((a) => a.type === "story_mention");
         await engine.handleMessage(
           userId,
           await resolveUsername(userId),
@@ -99,6 +103,8 @@ export async function dispatchWebhook(
             text: ev.message.text,
             sharedPostId: share?.payload?.ig_post_media_id ?? share?.payload?.reel_video_id ?? share?.payload?.id,
             sharedUrl: share?.payload?.url,
+            storyMention,
+            storyReply: !!ev.message.reply_to?.story,
           },
           ev.message.mid,
         );

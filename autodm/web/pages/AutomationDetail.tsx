@@ -56,6 +56,7 @@ const kindLabel = (kind: DeliveryLog["kind"], gated: boolean) =>
     nonFollower: "비팔로워 DM",
     reply: "댓글 답글",
     broadcast: "단체 DM",
+    rule: "자동 응답",
   })[kind];
 const ORIGIN_LABEL: Record<DeliveryLog["origin"], string> = {
   comment: "댓글",
@@ -65,6 +66,10 @@ const ORIGIN_LABEL: Record<DeliveryLog["origin"], string> = {
   batch: "일괄 발송",
   scheduled: "예약 발송",
   broadcast: "단체 DM",
+  message: "DM 키워드",
+  storyReply: "스토리 답장",
+  storyMention: "스토리 멘션",
+  iceBreaker: "대화 시작 질문",
 };
 const STATUS_TEXT: Record<
   DeliveryLog["status"],

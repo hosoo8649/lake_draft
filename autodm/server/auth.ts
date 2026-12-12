@@ -113,7 +113,7 @@ export function createAuth(store: Store) {
   const login = async (req: Request, res: Response) => {
     const ip = clientIp(req);
     const now = Date.now();
-    for (const [k, v] of attempts) if (v.until <= now) attempts.delete(k);
+    for (const [k, v] of attempts) if (v.until + 86_400_000 <= now) attempts.delete(k);
     globalFails = globalFails.filter((t) => t > now - 60_000);
     const a = attempts.get(ip);
     if (a && a.n >= 5 && a.until > now) {

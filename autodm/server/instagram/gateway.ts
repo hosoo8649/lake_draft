@@ -53,6 +53,10 @@ export interface Gateway {
   fetchPost(postId: string): Promise<Post | null>;
   /** sinceMs 이후의 댓글 (일괄 발송·추첨용) */
   fetchComments(postId: string, sinceMs: number): Promise<Comment[]>;
+  /** 댓글 숨기기 (악성·스팸 댓글 자동 숨김) */
+  hideComment(commentId: string): Promise<SendResult>;
+  /** 처음 대화할 때 보이는 질문(최대 4개) — 비우면 지워요 */
+  setIceBreakers(items: { question: string; payload: string }[]): Promise<SendResult>;
 }
 
 /** Graph API 오류를 사람이 읽을 수 있는 이유로 바꿔요 */

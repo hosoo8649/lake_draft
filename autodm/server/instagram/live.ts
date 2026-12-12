@@ -28,7 +28,7 @@ const isTimeout = (e: unknown) => e instanceof Error && (e.name === "TimeoutErro
 
 async function graph<T>(
   token: string,
-  method: "GET" | "POST",
+  method: "GET" | "POST" | "DELETE",
   path: string,
   params: Record<string, string> = {},
   body?: unknown,
@@ -157,6 +157,7 @@ export class LiveGateway implements Gateway {
       const res = await graph<{ id?: string }>(this.token(), "POST", `/${commentId}/replies`, { message: text });
       return { ok: true, messageId: res.id };
     } catch (e) {
+      if (isTimeout(e)) return { ok: false, error: "인스타그램 응답이 늦어 답글이 달렸는지 알 수 없어요 (두 번 달리지 않게 다시 달지 않았어요)", retryable: false };
       const r = fail(e);
       // 답글은 DM과 실패 이유가 달라요
       if (!r.ok && e instanceof GraphError && !r.authError) {
@@ -165,6 +166,29 @@ export class LiveGateway implements Gateway {
         if (e.info.code === 100) return { ...r, error: "댓글이 삭제됐거나 찾을 수 없어요", retryable: false };
       }
       return r;
+    }
+  }
+
+  async hideComment(commentId: string): Promise<SendResult> {
+    try {
+      await graph(this.token(), "POST", `/${commentId}`, { hide: "true" });
+      return { ok: true };
+    } catch (e) {
+      return fail(e);
+    }
+  }
+
+  /** 대화 시작 질문 — POST/DELETE /{인스타그램 계정}/messenger_profile (platform=instagram) */
+  async setIceBreakers(items: { question: string; payload: string }[]): Promise<SendResult> {
+    const me = this.igUserId();
+    if (!me) return { ok: false, error: "인스타그램 연결이 필요해요", retryable: false, authError: true };
+    try {
+      if (items.length)
+        await graph(this.token(), "POST", `/${me}/messenger_profile`, {}, { platform: "instagram", ice_breakers: [{ call_to_actions: items }] });
+      else await graph(this.token(), "DELETE", `/${me}/messenger_profile`, {}, { platform: "instagram", fields: ["ice_breakers"] });
+      return { ok: true };
+    } catch (e) {
+      return fail(e);
     }
   }
 
@@ -180,8 +204,8 @@ export class LiveGateway implements Gateway {
   }
 
   /** preferId: 공유한 계정이 여러 개면 이 계정을 먼저 골라요 (다시 연동할 때 지금 계정) */
-  async fetchProfile(preferId?: string): Promise<IGProfile> {
-    if (unifiedLogin()) return this.fetchProfileUnified(preferId);
+  async fetchProfile(preferId?: string, avoidId?: string): Promise<IGProfile> {
+    if (unifiedLogin()) return this.fetchProfileUnified(preferId, avoidId);
     const me = await graph<{
       user_id?: string;
       id: string;
@@ -205,7 +229,7 @@ export class LiveGateway implements Gateway {
    * 통합 로그인: 토큰의 /me 는 인스타그램 계정이 아니라 비즈니스 시스템 사용자예요.
    * 로그인할 때 공유한 인스타그램 계정을 /me/assigned_instagram_accounts 에서 찾아요.
    */
-  private async fetchProfileUnified(preferId?: string): Promise<IGProfile> {
+  private async fetchProfileUnified(preferId?: string, avoidId?: string): Promise<IGProfile> {
     let igId = this.igUserId();
     if (!igId) {
       const res = await graph<{ data?: { id: string; username?: string }[] }>(
@@ -215,7 +239,7 @@ export class LiveGateway implements Gateway {
         { fields: "id,username" },
       );
       const list = res.data ?? [];
-      const first = list.find((x) => x.id === preferId) ?? list[0];
+      const first = list.find((x) => x.id === preferId) ?? list.find((x) => x.id !== avoidId) ?? list[0];
       if (!first) throw new Error("연동할 인스타그램 계정을 찾지 못했어요. 로그인할 때 인스타그램 계정을 선택(공유)해 주세요");
       if (list.length > 1)
         console.warn(`[oauth] 공유된 인스타그램 계정이 ${list.length}개예요. @${first.username ?? first.id}(으)로 연동해요`);

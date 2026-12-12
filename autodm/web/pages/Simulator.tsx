@@ -487,12 +487,23 @@ export function SimulatorPage() {
                 >
                   ✈️ 이 게시물을 DM으로 공유
                 </ActionButton>
+                <ActionButton
+                  size="small"
+                  variant="neutralWeak"
+                  onClick={() =>
+                    call<{ skipped?: string }>("/demo/message", { fanId, storyMention: true, text: "" }, (r) =>
+                      toast(r.skipped ? "스토리 멘션 감사 DM이 꺼져 있어요 (메시지 자동 응답)" : "팬이 스토리에서 나를 멘션했어요 → 감사 DM", r.skipped ? "default" : "positive"),
+                    )
+                  }
+                >
+                  📣 내 계정을 스토리에 멘션
+                </ActionButton>
               </HStack>
               <HStack gap="x2" align="flex-end">
                 <div style={{ width: 200 }}>
                   <TextInput
-                    label="DM 보내기 (코드 등)"
-                    placeholder="예: AB7K"
+                    label="DM 보내기 (코드·키워드)"
+                    placeholder="예: AB7K, 가격"
                     value={code}
                     onChange={setCode}
                   />
@@ -507,8 +518,8 @@ export function SimulatorPage() {
                       (r) => {
                         toast(
                           r.skipped
-                            ? "이 코드에 답하는 자동화가 없어요"
-                            : "코드가 맞아요 → 같은 DM을 보내요",
+                            ? "이 DM에 답하는 자동화·자동 응답이 없어요"
+                            : "DM에 맞는 답장을 보내요",
                           r.skipped ? "default" : "positive",
                         );
                         setCode("");
@@ -517,6 +528,18 @@ export function SimulatorPage() {
                   }
                 >
                   보내기
+                </ActionButton>
+                <ActionButton
+                  variant="neutralWeak"
+                  disabled={!code.trim()}
+                  onClick={() =>
+                    call<{ skipped?: string }>("/demo/message", { fanId, text: code, storyReply: true }, (r) => {
+                      toast(r.skipped ? "스토리 답장에 답하는 자동 응답이 없어요" : "스토리 답장에 맞는 답장을 보내요", r.skipped ? "default" : "positive");
+                      setCode("");
+                    })
+                  }
+                >
+                  스토리 답장으로
                 </ActionButton>
               </HStack>
             </VStack>

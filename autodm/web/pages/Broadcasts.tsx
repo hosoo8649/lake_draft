@@ -35,6 +35,8 @@ const KIND_LABEL: Record<Contact["lastInboundKind"], string> = {
   postback: "버튼 누름",
   share: "게시물 공유",
   code: "코드 보냄",
+  storyReply: "스토리 답장",
+  storyMention: "스토리 멘션",
 };
 
 /** 마감까지 남은 시간 */

@@ -63,6 +63,16 @@ export class DemoGateway implements Gateway {
     return this.deliver(userId, msg, ctx);
   }
 
+  async hideComment(commentId: string): Promise<SendResult> {
+    this.store.db.demo.hidden = [...(this.store.db.demo.hidden ?? []), commentId].slice(-200);
+    return { ok: true };
+  }
+
+  async setIceBreakers(items: { question: string; payload: string }[]): Promise<SendResult> {
+    this.store.db.demo.iceBreakers = items;
+    return { ok: true };
+  }
+
   async replyToComment(commentId: string, text: string): Promise<SendResult> {
     this.store.db.demo.replies.push({ commentId, text, createdAt: this.now() });
     return { ok: true };

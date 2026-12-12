@@ -20,6 +20,11 @@ export const LIMITS = {
   replySetName: 20,
   uploadBytes: 8 * 1024 * 1024,
   linkTitle: 40,
+  /** 대화 시작 질문 개수·글자 수 (인스타그램 최대 4개) */
+  iceBreakers: 4,
+  iceBreakerQuestion: 80,
+  /** 자동 숨김 단어 개수 */
+  moderationKeywords: 100,
 } as const;
 
 export const DAY = 24 * 60 * 60 * 1000;

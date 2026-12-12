@@ -35,12 +35,28 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
   // .env의 PUBLIC_BASE_URL이 있으면 그게 우선이에요 (예전에 저장한 터널 주소가 서버 도메인을 덮어쓰지 않게)
   const publicBase = () => (config.publicBaseUrl || db().settings.publicBaseUrl).replace(/\/$/, "");
 
-  /** 계정을 바꾸거나 해지해도 남기는 것: 템플릿·내 링크·답글 모음·설정 */
+  /**
+   * 계정을 바꾸거나 해지해도 남기는 것: 템플릿·내 링크·답글 모음·메시지 자동 응답·설정,
+   * 관리자 비밀번호·로그인(바깥에서 쓰던 사람이 로그아웃되지 않게), 수신 거부(팬의 요청은 계속 지켜요)
+   */
   const keepLibrary = () => {
     const s = db().settings;
     // 제한 신호는 계정마다 달라서 지워요 (자동으로 멈춘 답글도 다시 켜요)
-    const settings: Settings = { ...s, replyPaused: s.risk.autoPausedReplies ? false : s.replyPaused, risk: { signals: [] } };
-    return { templates: db().templates, links: db().links, replySets: db().replySets, settings };
+    const settings: Settings = { ...s, replyPaused: s.risk.autoPausedReplies ? false : s.replyPaused, risk: { signals: [] }, iceBreakerSync: undefined };
+    return {
+      templates: db().templates,
+      links: db().links,
+      replySets: db().replySets,
+      messageRules: db().messageRules,
+      settings,
+      auth: db().auth,
+      optOuts: db().optOuts,
+    };
+  };
+  /** 계정을 바꾸거나 해지·데모로 다시 시작 — 메모리에 있던 발송 상태(제한으로 쉬는 중 등)도 비워요 */
+  const resetAccount = () => {
+    store.reset({ ...emptyDB(), ...keepLibrary() });
+    engine.resetTransient();
   };
 
   // 메일 알림 — 바깥에서 열 수 있는 주소가 있으면 설정 화면 링크를 넣어요
@@ -181,7 +197,8 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
       const wasLive = prev?.mode === "live" && !!prev.igUserId;
       const tmpGw = new LiveGateway(() => token, () => undefined);
       // 공유한 계정이 여러 개면 지금 연동된 계정을 먼저 골라요
-      const profile = await tmpGw.fetchProfile(wasLive ? prev!.igUserId : undefined);
+      // "다른 계정으로 연동하기"면 지금 계정이 아닌 쪽을 골라요
+      const profile = await tmpGw.fetchProfile(wasLive && !db().oauthSwitch ? prev!.igUserId : undefined, wasLive && db().oauthSwitch ? prev!.igUserId : undefined);
       const otherAccount = wasLive && prev!.igUserId !== profile.igUserId;
       if (otherAccount && !db().oauthSwitch) {
         // 다시 연동하다 다른 계정이 선택됐어요 → 지금 자동화·기록을 지키려고 바꾸지 않아요
@@ -191,8 +208,10 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
         return;
       }
       // 데모에서 넘어오거나 "다른 계정으로 연동하기"로 바꾸면 이전 자동화·기록은 비워요 (같은 계정 재연동은 유지)
+      const returnTo = db().oauthReturn; // 초기화해도 처음 연동을 시작한 화면으로 돌아가게
       if (!wasLive || otherAccount) {
-        store.reset({ ...emptyDB(), ...keepLibrary() });
+        resetAccount();
+        db().oauthReturn = returnTo;
       }
       db().account = {
         connected: true,
@@ -207,6 +226,8 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
       db().posts = await liveGw.fetchPosts().catch(() => [] as Post[]);
       db().oauthState = undefined;
       store.changed();
+      // 대화 시작 질문은 계정마다 인스타그램에 따로 반영해야 해요
+      if (db().messageRules.some((r) => r.type === "iceBreaker")) void services.syncIceBreakers();
       res.redirect(webUrl("/connect/confirm"));
     } catch (e) {
       console.error("[oauth]", e);
@@ -270,7 +291,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
 
   /* 계정 */
   api.post("/account/demo", (_req, res) => {
-    store.reset({ ...emptyDB(), ...keepLibrary() });
+    resetAccount();
     db().account = { connected: true, mode: "demo", ...DEMO_PROFILE, connectedAt: now() };
     seedDemo(store, now());
     res.json(publicAccount(db().account));
@@ -278,7 +299,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
 
   /** 연동 해지 — 자동화와 기록이 모두 삭제돼요 */
   api.delete("/account", (_req, res) => {
-    store.reset({ ...emptyDB(), ...keepLibrary() });
+    resetAccount();
     res.json({ ok: true });
   });
 
@@ -383,6 +404,25 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     const name = `${uid("img")}.${ext}`;
     fs.writeFileSync(path.join(uploadDir, name), body);
     res.status(201).json({ url: `/uploads/${name}` });
+  });
+
+  /* 메시지 자동 응답 (DM 키워드·스토리 답장·스토리 멘션·대화 시작 질문) */
+  api.get("/message-rules", (_req, res) => {
+    res.json({ rules: services.listRules(), iceBreakerSync: db().settings.iceBreakerSync ?? null });
+  });
+  api.post("/message-rules", (req, res) => res.status(201).json(services.upsertRule({ ...req.body, id: undefined })));
+  api.put("/message-rules/:id", (req, res) => res.json(services.upsertRule({ ...req.body, id: String(req.params.id) })));
+  api.delete("/message-rules/:id", (req, res) => {
+    services.deleteRule(String(req.params.id));
+    res.json({ ok: true });
+  });
+  api.post("/ice-breakers/sync", async (_req, res) => res.json(await services.syncIceBreakers()));
+
+  /* 악성·스팸 댓글 자동 숨김 */
+  api.get("/moderation", (_req, res) => res.json({ ...db().settings.moderation, recent: db().hiddenComments }));
+  api.put("/moderation", (req, res) => {
+    services.setModeration(req.body ?? {});
+    res.json({ ...db().settings.moderation, recent: db().hiddenComments });
   });
 
   /* 내 링크 */
@@ -677,7 +717,12 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
       sharedPostId: req.body.sharedPostId,
     });
     store.changed();
-    const r = await engine.handleMessage(fan.id, fan.username, { text: req.body.text, sharedPostId: req.body.sharedPostId });
+    const r = await engine.handleMessage(fan.id, fan.username, {
+      text: req.body.text,
+      sharedPostId: req.body.sharedPostId,
+      storyReply: !!req.body.storyReply,
+      storyMention: !!req.body.storyMention,
+    });
     await engine.tick();
     res.json(r);
   });

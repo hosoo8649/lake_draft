@@ -1,4 +1,5 @@
 import {
+  IconDot3HorizontalChatbubbleLeftLine,
   IconBookmarkLine,
   IconChevronRightLine,
   IconDot3VerticalLine,
@@ -243,6 +244,7 @@ export function HomePage() {
           <List>
             {[
               { icon: <IconBookmarkLine />, title: "내 템플릿", desc: data.templateCount ? `${data.templateCount}개 저장됨` : "자주 쓰는 DM 저장하기", to: "/templates" },
+              { icon: <IconDot3HorizontalChatbubbleLeftLine />, title: "메시지 자동 응답", desc: "DM 키워드·스토리 답장·스토리 멘션·질문 버튼·스팸 댓글 숨김", to: "/messages" },
               { icon: <IconMegaphoneLine />, title: "단체 DM", desc: "24시간 안에 반응한 팬에게 한 번에 보내기", to: "/broadcasts" },
               { icon: <IconTrophyLine />, title: "댓글 추첨", desc: "이벤트 댓글에서 당첨자 뽑기", to: "/draws" },
               { icon: <IconQuestionmarkCircleLine />, title: "DM이 안 가요?", desc: "원인과 해결 방법", to: "/help?tab=dm" },

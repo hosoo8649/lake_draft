@@ -62,6 +62,16 @@ class MockGateway implements Gateway {
   async fetchComments() {
     return [];
   }
+  hidden: string[] = [];
+  async hideComment(id: string): Promise<SendResult> {
+    this.hidden.push(id);
+    return { ok: true };
+  }
+  iceBreakers: { question: string; payload: string }[] | null = null;
+  async setIceBreakers(items: { question: string; payload: string }[]): Promise<SendResult> {
+    this.iceBreakers = items;
+    return { ok: true };
+  }
 }
 
 function setupEngine() {
@@ -290,6 +300,14 @@ describe("다시 연동할 때 다른 계정이 선택되면", () => {
     expect(store.db.automations).toHaveLength(1);
   });
 
+  it("'다른 계정으로 연동하기'에서 두 계정을 모두 공유하면 지금 계정이 아닌 쪽으로 바꾼다", async () => {
+    const { store } = await reconnect([
+      { id: "mine", username: "mine" },
+      { id: "other", username: "other_acc" },
+    ], "?switch=1");
+    expect(store.db.account?.igUserId).toBe("other");
+  });
+
   it("'다른 계정으로 연동하기'로 시작했으면 계정을 바꾼다", async () => {
     const { store, location } = await reconnect([{ id: "other", username: "other_acc" }], "?switch=1");
     expect(location).toContain("/connect/confirm");
@@ -397,3 +415,132 @@ async function withServer(app: ReturnType<typeof createApp>["app"], fn: (base: s
     server.close();
   }
 }
+
+describe("재검수에서 나온 문제", () => {
+  it("계정을 바꾸거나 데모로 다시 시작하면 예전 계정의 '발송 쉬는 중' 상태가 넘어오지 않는다", async () => {
+    const { engine, gw } = setupEngine();
+    gw.next = () => ({ ok: false, error: "제한", retryable: true, risk: true });
+    await queueFans(engine, 1);
+    await engine.tick();
+    expect(engine.sendingHold()).not.toBeNull();
+    engine.resetTransient();
+    expect(engine.sendingHold()).toBeNull();
+  });
+
+  it("데모로 다시 시작해도 바깥에서 로그인한 사람은 로그아웃되지 않고, 수신 거부도 지켜진다", async () => {
+    config.adminPassword = "correct-horse-battery";
+    const store = new Store(null);
+    const { app } = createApp(store, { now });
+    store.db.optOuts = { fan_9: clock };
+    await withServer(app, async (base) => {
+      const h = { "content-type": "application/json", "x-autodm": "1", "x-forwarded-for": "8.8.8.8" };
+      const login = await fetch(`${base}/api/login`, { method: "POST", headers: h, body: JSON.stringify({ password: "correct-horse-battery" }) });
+      const cookie = login.headers.get("set-cookie")!.split(";")[0];
+      expect((await fetch(`${base}/api/account/demo`, { method: "POST", headers: { ...h, cookie }, body: "{}" })).status).toBe(200);
+      expect((await fetch(`${base}/api/state`, { headers: { ...h, cookie } })).status).toBe(200);
+    });
+    expect(store.db.optOuts).toEqual({ fan_9: clock });
+  });
+
+  it("연결이 끊긴 동안 누른 팔로우 확인 버튼은 버리지 않고, 다시 연동하면 본 DM을 보낸다", async () => {
+    const { store, gw, engine, services } = setupEngine();
+    const dm = defaultDM();
+    dm.followGate.enabled = true;
+    dm.main = textMessage("본 DM", [emptyButton("보러 가기", "https://example.com/p")]);
+    const a = services.createAutomation({ postId: "post_2", nextPost: false, trigger: { type: "all", keywords: [] }, dm, extras: defaultExtras(), sendMode: "immediate" });
+    let checks = 0;
+    gw.isFollower = async () => {
+      checks++;
+      return true;
+    };
+    store.db.account!.needsReauth = true;
+    expect(await engine.handlePostback("fan1", "fan1", `FC|${a.id}`)).toEqual({ skipped: "checking" });
+    for (let i = 0; i < 10; i++) {
+      clock += 5 * MINUTE;
+      await engine.tick();
+    }
+    expect(checks).toBe(0);
+    expect(store.db.pendingChecks).toHaveLength(1);
+    store.db.account!.needsReauth = false; // 다시 연동
+    await engine.tick();
+    await engine.tick();
+    expect(store.db.deliveries.filter((d) => d.kind === "main" && d.status === "sent").map((d) => d.userId)).toEqual(["fan1"]);
+  });
+
+  it("DM이 막혀 쉬는 동안에도 댓글 답글은 따로 보낸다", async () => {
+    const { store, gw, engine, a } = setupEngine();
+    a.extras.commentReply.enabled = true;
+    let replies = 0;
+    gw.replyToComment = async () => {
+      replies++;
+      return { ok: true };
+    };
+    await queueFans(engine, 1);
+    await engine.tick(); // DM 성공 → 답글이 대기열에
+    gw.next = () => ({ ok: false, error: "제한", retryable: true, risk: true });
+    await engine.handleComment(comment("fanB")); // 다른 팬의 DM은 막혀요
+    for (let i = 0; i < 6; i++) {
+      clock += 30_000;
+      await engine.tick();
+    }
+    expect(engine.sendingHold()).not.toBeNull();
+    expect(replies).toBe(1);
+    expect(store.db.deliveries.filter((d) => d.kind === "reply" && d.status === "sent")).toHaveLength(1);
+  });
+
+  it("끄기 전에 보내던 DM이 끝날 때까지 기다릴 수 있다", async () => {
+    const { store, gw, engine } = setupEngine();
+    let release!: () => void;
+    gw.next = () => new Promise<SendResult>((r) => (release = () => r({ ok: true })));
+    await queueFans(engine, 1);
+    void engine.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    let done = false;
+    const waiting = engine.idle().then(() => (done = true));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(done).toBe(false);
+    release();
+    await waiting;
+    expect(store.db.deliveries[0].status).toBe("sent");
+  });
+
+  it("같은 곳에서 계속 틀리면 기다리는 시간이 늘어난다 (1분 → 2분)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: START });
+    try {
+      config.adminPassword = "correct-horse-battery";
+      const { app } = createApp(new Store(null), { now });
+      await withServer(app, async (base) => {
+        const tryLogin = async () =>
+          (await fetch(`${base}/api/login`, { method: "POST", headers: { "content-type": "application/json", "x-autodm": "1", "x-forwarded-for": "9.9.9.9" }, body: JSON.stringify({ password: "wrong" }) })).status;
+        for (let i = 0; i < 5; i++) await tryLogin();
+        expect(await tryLogin()).toBe(429);
+        vi.setSystemTime(START + 61_000);
+        expect(await tryLogin()).toBe(401); // 1분 지나면 다시 시도할 수 있지만
+        vi.setSystemTime(START + 61_000 + 61_000);
+        expect(await tryLogin()).toBe(429); // 이번에는 2분을 기다려야 해요
+        vi.setSystemTime(START + 61_000 + 121_000);
+        expect(await tryLogin()).toBe(401);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("데이터 파일이 깨져 백업으로 시작하면, 첫 저장 때 깨진 파일로 백업을 덮어쓰지 않는다", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "caroldm-test-"));
+    const file = path.join(dir, "db.json");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const good = JSON.stringify({ version: 1, templates: [{ id: "t1" }] });
+    fs.writeFileSync(`${file}.bak`, good);
+    fs.writeFileSync(file, "{깨진");
+    const store = new Store(file);
+    store.flush();
+    expect(fs.readFileSync(`${file}.bak`, "utf8")).toBe(good);
+    // 같은 깨진 파일로 여러 번 켜져도 보관본은 하나만
+    fs.writeFileSync(file, "{깨진");
+    new Store(file);
+    new Store(file);
+    expect(fs.readdirSync(dir).filter((f) => f.includes(".corrupt-"))).toHaveLength(1);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});

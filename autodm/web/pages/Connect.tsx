@@ -90,7 +90,7 @@ export function ConnectPage() {
     if (acc?.connected) {
       const ok = await confirm({
         title: "데모를 처음부터 다시 시작할까요?",
-        description: "지금 계정의 자동화와 발송 기록이 모두 지워져요. 템플릿과 내 링크는 남아요.",
+        description: "지금 계정의 자동화와 발송 기록이 모두 지워져요. 템플릿·내 링크·메시지 자동 응답은 남아요.",
         confirmLabel: "다시 시작",
         danger: true,
       });
@@ -112,7 +112,7 @@ export function ConnectPage() {
   const disconnect = async () => {
     const ok = await confirm({
       title: "연동을 해지할까요?",
-      description: "해지하면 설정했던 자동화와 기록이 모두 삭제되며 복구할 수 없어요. 템플릿과 내 링크는 남아요.",
+      description: "해지하면 설정했던 자동화와 기록이 모두 삭제되며 복구할 수 없어요. 템플릿·내 링크·메시지 자동 응답은 남아요.",
       confirmLabel: "연동 해지",
       danger: true,
     });

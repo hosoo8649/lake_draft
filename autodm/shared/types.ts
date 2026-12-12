@@ -206,8 +206,8 @@ export interface AutomationView extends Automation {
 
 /* ───────────── 발송 기록 ───────────── */
 
-export type DeliveryKind = "gate" | "main" | "nonFollower" | "reply" | "broadcast";
-export type DeliveryOrigin = "comment" | "share" | "code" | "postback" | "batch" | "scheduled" | "broadcast";
+export type DeliveryKind = "gate" | "main" | "nonFollower" | "reply" | "broadcast" | "rule";
+export type DeliveryOrigin = "comment" | "share" | "code" | "postback" | "batch" | "scheduled" | "broadcast" | "message" | "storyReply" | "storyMention" | "iceBreaker";
 export type DeliveryStatus = "queued" | "sent" | "failed" | "retrying" | "skipped";
 
 export interface DeliveryLog {
@@ -321,6 +321,54 @@ export interface Settings {
   risk: RiskState;
   /** 메일 알림 (Gmail) */
   alerts: AlertSettings;
+  /** 악성·스팸 댓글 자동 숨김 */
+  moderation: ModerationSettings;
+  /** 대화 시작 질문을 인스타그램에 마지막으로 반영한 결과 */
+  iceBreakerSync?: { at: number; ok: boolean; error?: string };
+}
+
+/** 이 말이 들어간 댓글은 자동으로 숨기고 DM도 보내지 않아요 */
+export interface ModerationSettings {
+  enabled: boolean;
+  keywords: string[];
+}
+
+/** 자동으로 숨긴 댓글 (최근 50개, 보관 기간이 지나면 지워요) */
+export interface HiddenComment {
+  id: Id;
+  postId: Id;
+  username: string;
+  text: string;
+  keyword: string;
+  at: number;
+  /** 인스타그램에서 숨기지 못한 이유 */
+  error?: string;
+}
+
+/* ───────────── 메시지 자동 응답 (DM·스토리) ───────────── */
+
+/**
+ * keyword: DM에 키워드가 들어 있으면 · storyReply: 내 스토리에 답장하면 (키워드를 비우면 모든 답장)
+ * storyMention: 팬이 자기 스토리에서 나를 @멘션하면 · iceBreaker: 처음 대화할 때 보이는 질문을 누르면
+ */
+export type MessageRuleType = "keyword" | "storyReply" | "storyMention" | "iceBreaker";
+
+export interface MessageRule {
+  id: Id;
+  type: MessageRuleType;
+  enabled: boolean;
+  keywords: string[];
+  /** iceBreaker: 질문 (최대 80자) */
+  question?: string;
+  /** 보낼 DM — 문구 + 링크 버튼 최대 3개 */
+  text: string;
+  buttons: DMButton[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MessageRuleView extends MessageRule {
+  stats: { sent: number; clicks: number };
 }
 
 /**
@@ -361,7 +409,7 @@ export interface Contact {
   username: string;
   /** 팬이 마지막으로 직접 반응한 때 (DM 보내기·버튼 누르기) — 이때부터 24시간 동안 보낼 수 있어요 */
   lastInboundAt: number;
-  lastInboundKind: "message" | "postback" | "share" | "code";
+  lastInboundKind: "message" | "postback" | "share" | "code" | "storyReply" | "storyMention";
   firstSeenAt: number;
 }
 
@@ -420,4 +468,8 @@ export interface DemoState {
   fans: DemoFan[];
   inbox: DemoInboxMessage[];
   replies: { commentId: Id; text: string; createdAt: number }[];
+  /** 데모에서 숨긴 댓글 id */
+  hidden?: Id[];
+  /** 데모에 반영한 대화 시작 질문 */
+  iceBreakers?: { question: string; payload: string }[];
 }

@@ -139,6 +139,13 @@ export function pruneRecords(store: Store, now: number): number {
     db.comments = comments;
   }
 
+  /* 자동으로 숨긴 댓글 */
+  const hidden = db.hiddenComments.filter((h) => h.at >= cutoff);
+  if (hidden.length !== db.hiddenComments.length) {
+    removed += db.hiddenComments.length - hidden.length;
+    db.hiddenComments = hidden;
+  }
+
   /* 팬 반응 기록 (단체 DM은 24시간 안의 반응만 써요) */
   for (const [id, c] of Object.entries(db.contacts)) {
     if (c.lastInboundAt >= cutoff) continue;

@@ -1,7 +1,7 @@
 import { uid } from "../../shared/factory";
 import { DAY, HOUR, LIMITS, MESSAGING_WINDOW_MS, MINUTE, SAFETY_DEFAULTS, isCodeFormat, isOptOut, normalizeCode } from "../../shared/limits";
 import { replyPool } from "../../shared/presets";
-import type { Automation, Broadcast, Comment, Contact, DeliveryKind, DeliveryLog, DeliveryOrigin } from "../../shared/types";
+import type { Automation, Broadcast, Comment, Contact, DeliveryKind, DeliveryLog, DeliveryOrigin, MessageRule } from "../../shared/types";
 import { findConflicts, keywordHit } from "../../shared/validation";
 import type { Gateway, OutgoingMessage, SendResult } from "../instagram/gateway";
 import { archivedFans, archivedLink, archivedMain, archivedReached } from "../retention";
@@ -31,6 +31,11 @@ const HOLD_MIN = 15 * MINUTE;
 const HOLD_MAX = HOUR;
 /** 같은 버튼을 다시 눌러도 이 간격 안에는 클릭을 한 번만 세요 (링크 연타로 기록이 불어나지 않게) */
 const CLICK_DEDUPE_MS = HOUR;
+/** 메시지 자동 응답: 같은 팬에게 같은 답장은 이 간격에 한 번 (대화가 핑퐁처럼 반복되지 않게) — 대화 시작 질문은 다시 누르면 다시 답해요 */
+const RULE_COOLDOWN_MS = 24 * HOUR;
+const ICE_BREAKER_COOLDOWN_MS = MINUTE;
+/** 대화 시작 질문 버튼의 payload 앞부분 */
+export const ICE_BREAKER_PREFIX = "IB|";
 
 export interface EngineOptions {
   now?: () => number;
@@ -161,6 +166,14 @@ export class Engine {
     if (post) post.commentsCount += 1;
     this.store.changed();
 
+    // 악성·스팸 단어가 들어간 댓글은 숨기고 DM도 보내지 않아요 (답글 포함, 내 댓글은 빼고)
+    if (!this.isOwn(c.userId, c.username)) {
+      const bad = this.moderationHit(c.text);
+      if (bad) {
+        await this.hideComment(c, bad);
+        return { skipped: "hidden" };
+      }
+    }
     if (c.parentId) return { skipped: "reply-comment" };
     if (this.isOwn(c.userId, c.username)) return { skipped: "own-comment" };
     if (post?.restricted) return { skipped: "restricted-post" };
@@ -191,6 +204,22 @@ export class Engine {
     // 댓글 답글은 DM이 실제로 나간 뒤에 달아요 (sendItem → queueReply)
     this.store.changed();
     return { automationId: a.id };
+  }
+
+  private moderationHit(text: string): string | null {
+    const m = this.db.settings.moderation;
+    if (!m?.enabled || !m.keywords.length) return null;
+    return keywordHit({ type: "keyword", keywords: m.keywords }, text);
+  }
+
+  private async hideComment(c: Comment, keyword: string): Promise<void> {
+    const r = await this.gateway().hideComment(c.id);
+    if (!r.ok && r.authError) this.markNeedsReauth();
+    this.db.hiddenComments = [
+      { id: c.id, postId: c.postId, username: c.username, text: c.text, keyword, at: this.now(), error: r.ok ? undefined : r.error },
+      ...this.db.hiddenComments,
+    ].slice(0, 50);
+    this.store.changed();
   }
 
   /** 팔로우 확인 버튼 (postback) */
@@ -231,6 +260,13 @@ export class Engine {
     if (!this.firstTime(eventId)) return { skipped: "duplicate" };
     // 팬이 버튼을 눌렀어요 → 24시간 동안 메시지를 보낼 수 있어요
     this.touchContact(userId, username, "postback");
+    if (payload.startsWith(ICE_BREAKER_PREFIX)) {
+      const rule = this.db.messageRules.find((r) => r.id === payload.slice(ICE_BREAKER_PREFIX.length) && r.type === "iceBreaker" && r.enabled);
+      if (!rule) return { skipped: "rule-off" };
+      const r = this.respondRule(rule, userId, username, "iceBreaker");
+      if (!r.skipped) await this.tick();
+      return { skipped: r.skipped };
+    }
     if (!payload.startsWith(FOLLOW_CHECK_PREFIX)) return { skipped: "unknown-payload" };
     const a = this.db.automations.find((x) => x.id === payload.slice(FOLLOW_CHECK_PREFIX.length));
     if (!a) return { skipped: "automation-deleted" };
@@ -241,6 +277,12 @@ export class Engine {
     // 버튼을 빠르게 두 번 눌러도 확인은 한 번만 (확인하는 동안 들어온 요청은 건너뛰어요)
     const key = `${a.id}|${userId}`;
     if (this.checking.has(key)) return { skipped: "checking" };
+    // 연결이 끊긴 동안에는 확인하지 않고 기다렸다가, 다시 연동하면 확인해요 (시도 횟수도 세지 않아요)
+    if (this.reauthPending()) {
+      this.db.pendingChecks.push({ automationId: a.id, userId, username, attempts: 0, notBefore: this.now() });
+      this.store.changed();
+      return { skipped: "checking" };
+    }
     this.checking.add(key);
     let follower: boolean | null;
     try {
@@ -275,7 +317,13 @@ export class Engine {
   }
 
   /** 팔로우 여부를 다시 확인 (tick마다) */
+  private reauthPending(): boolean {
+    const acc = this.db.account;
+    return acc?.mode === "live" && !!acc.needsReauth;
+  }
+
   private async retryFollowChecks(): Promise<void> {
+    if (this.reauthPending()) return; // 다시 연동할 때까지 기다려요
     const due = this.db.pendingChecks.filter((p) => p.notBefore <= this.now());
     for (const p of due) {
       const a = this.db.automations.find((x) => x.id === p.automationId);
@@ -319,9 +367,9 @@ export class Engine {
   async handleMessage(
     userId: string,
     username: string,
-    msg: { text?: string; sharedPostId?: string; sharedUrl?: string },
+    msg: { text?: string; sharedPostId?: string; sharedUrl?: string; storyMention?: boolean; storyReply?: boolean },
     eventId?: string,
-  ): Promise<{ automationId?: string; skipped?: string }> {
+  ): Promise<{ automationId?: string; ruleId?: string; skipped?: string }> {
     if (this.isOwn(userId, username)) return { skipped: "own" };
     if (!this.firstTime(eventId)) return { skipped: "duplicate" };
     // "그만"·"수신거부" 같은 요청은 바로 받아들여요 (단체 DM 대상에서 빼고 보낼 예정이던 단체 DM도 취소)
@@ -333,8 +381,21 @@ export class Engine {
     this.touchContact(
       userId,
       username,
-      msg.sharedPostId || msg.sharedUrl ? "share" : isCodeFormat(msg.text?.trim() ?? "") ? "code" : "message",
+      msg.storyMention
+        ? "storyMention"
+        : msg.storyReply
+          ? "storyReply"
+          : msg.sharedPostId || msg.sharedUrl
+            ? "share"
+            : isCodeFormat(msg.text?.trim() ?? "")
+              ? "code"
+              : "message",
     );
+    // 팬이 자기 스토리에서 나를 멘션했어요 → 감사 DM
+    if (msg.storyMention) {
+      const rule = this.db.messageRules.find((r) => r.type === "storyMention" && r.enabled);
+      return rule ? this.respondRule(rule, userId, username, "storyMention") : { skipped: "no-match" };
+    }
     let a: Automation | undefined;
     let origin: DeliveryOrigin = "code";
     if (msg.sharedPostId || msg.sharedUrl) {
@@ -356,7 +417,11 @@ export class Engine {
       );
       origin = "code";
     }
-    if (!a) return { skipped: "no-match" };
+    if (!a) {
+      // 자동화(공유·코드)에 걸리지 않은 메시지는 메시지 자동 응답으로 — 스토리 답장 규칙이 먼저, 없으면 DM 키워드
+      const rule = this.matchRule(text, !!msg.storyReply);
+      return rule ? this.respondRule(rule, userId, username, msg.storyReply ? "storyReply" : "message") : { skipped: "no-match" };
+    }
     if (this.db.settings.dmPaused) return { automationId: a.id, skipped: "paused" };
     this.enqueue(a, {
       kind: a.dm.followGate.enabled ? "gate" : "main",
@@ -368,6 +433,53 @@ export class Engine {
     });
     this.store.changed();
     return { automationId: a.id };
+  }
+
+  /** 메시지에 맞는 자동 응답 — 키워드가 맞는 규칙이 '모든 답장' 규칙보다 먼저 */
+  matchRule(text: string, storyReply: boolean): MessageRule | null {
+    const on = this.db.messageRules.filter((r) => r.enabled);
+    const hit = (r: MessageRule) => r.keywords.length > 0 && !!keywordHit({ type: "keyword", keywords: r.keywords }, text);
+    if (storyReply) {
+      const story = on.filter((r) => r.type === "storyReply");
+      const m = story.find(hit) ?? story.find((r) => r.keywords.length === 0);
+      if (m) return m;
+    }
+    return on.find((r) => r.type === "keyword" && hit(r)) ?? null;
+  }
+
+  /** 자동 응답을 대기열에 넣어요 (같은 팬에게 같은 답장은 24시간에 한 번) */
+  private respondRule(rule: MessageRule, userId: string, username: string, origin: DeliveryOrigin): { ruleId: string; skipped?: string } {
+    if (this.db.settings.dmPaused) return { ruleId: rule.id, skipped: "paused" };
+    const key = `mr:${rule.id}`;
+    const since = this.now() - (rule.type === "iceBreaker" ? ICE_BREAKER_COOLDOWN_MS : RULE_COOLDOWN_MS);
+    if (this.hasDelivery(key, userId, "rule", ["sent", "queued", "retrying"], since)) return { ruleId: rule.id, skipped: "already-sent" };
+    const log: DeliveryLog = {
+      id: uid("dl"),
+      automationId: key,
+      postId: null,
+      userId,
+      username,
+      kind: "rule",
+      origin,
+      status: "queued",
+      createdAt: this.now(),
+    };
+    this.db.deliveries.push(log);
+    this.pushPriority({
+      id: uid("q"),
+      automationId: key,
+      deliveryId: log.id,
+      kind: "rule",
+      origin,
+      postId: null,
+      userId,
+      username,
+      notBefore: 0,
+      attempts: 0,
+      createdAt: this.now(),
+    });
+    this.store.changed();
+    return { ruleId: rule.id };
   }
 
   /** 읽음 처리 (messaging_seen) — 그 사용자에게 보낸 DM을 읽음으로 */
@@ -673,9 +785,16 @@ export class Engine {
       attempts: 0,
       createdAt: this.now(),
     };
-    if (p.priority) this.db.queue.unshift(item);
+    if (p.priority) this.pushPriority(item);
     else this.db.queue.push(item);
     return log;
+  }
+
+  /** 팬이 방금 반응한 발송은 앞쪽에 넣되, 그중에서는 먼저 온 팬이 먼저 받아요 */
+  private pushPriority(item: QueueItem): void {
+    const i = this.db.queue.findIndex((q) => q.notBefore !== 0);
+    if (i < 0) this.db.queue.push(item);
+    else this.db.queue.splice(i, 0, item);
   }
 
   /** 예약 시각을 바꾸면 모아 둔 발송도 함께 옮겨요 */
@@ -713,6 +832,17 @@ export class Engine {
   private holdMs = 0;
   private holdReason = "";
 
+  /** 계정을 바꾸거나 데모로 다시 시작하면 메모리에 있던 발송 상태를 비워요 (예전 계정의 제한이 넘어오지 않게) */
+  resetTransient(): void {
+    this.holdUntil = 0;
+    this.holdMs = 0;
+    this.holdReason = "";
+    this.failedAttempts = [];
+    this.seenEvents.clear();
+    this.clickSeen.clear();
+    this.checking.clear();
+  }
+
   /** 발송을 잠시 쉬는 중인지 (화면 안내용) */
   sendingHold(): { until: number; reason: string } | null {
     const acc = this.db.account;
@@ -724,14 +854,24 @@ export class Engine {
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
-    try {
-      this.fireSchedules();
-      await this.retryFollowChecks();
-      await this.drainQueue();
-      this.finishBatches();
-    } finally {
-      this.ticking = false;
-    }
+    this.running = (async () => {
+      try {
+        this.fireSchedules();
+        await this.retryFollowChecks();
+        await this.drainQueue();
+        this.finishBatches();
+      } finally {
+        this.ticking = false;
+        this.running = null;
+      }
+    })();
+    return this.running;
+  }
+
+  private running: Promise<void> | null = null;
+  /** 지금 보내고 있는 발송이 끝날 때까지 기다려요 (서버를 끄기 전에 — 끝난 결과를 저장해야 다시 켤 때 두 번 보내지 않아요) */
+  idle(): Promise<void> {
+    return this.running ?? Promise.resolve();
   }
 
   private fireSchedules(): void {
@@ -766,8 +906,9 @@ export class Engine {
   }
 
   private async drainQueue(): Promise<void> {
-    // 연결이 끊겼거나 인스타그램이 막은 동안에는 보내지 않고 기다려요 (대기열은 그대로 남아요)
-    if (this.sendingHold()) return;
+    // 연결이 끊긴 동안에는 아무것도 보내지 않고, 인스타그램이 DM을 막은 동안에는 DM만 쉬어요 (대기열은 그대로)
+    if (this.reauthPending()) return;
+    const dmHeld = this.holdUntil > this.now();
     const s = this.db.settings;
     const limit = s.rateLimitPerHour;
     let dmBudget = Math.max(0, limit - this.sentInLastHour("dm"));
@@ -789,6 +930,7 @@ export class Engine {
       if (!this.db.queue.includes(item)) continue;
       const paused = this.db.settings.dmPaused;
       const isReply = item.kind === "reply";
+      if (dmHeld && !isReply) continue;
       const owner = this.db.automations.find((x) => x.id === item.automationId);
       if (isReply) {
         // 답글을 끈 뒤에는 밀려 있던 답글도 달지 않아요
@@ -879,6 +1021,7 @@ export class Engine {
     const db = this.db;
     const log = db.deliveries.find((d) => d.id === item.deliveryId);
     if (item.kind === "broadcast") return this.sendBroadcastItem(item, log);
+    if (item.kind === "rule") return this.sendRuleItem(item, log);
     const a = db.automations.find((x) => x.id === item.automationId);
     const removeItem = () => {
       db.queue = db.queue.filter((q) => q.id !== item.id);
@@ -916,6 +1059,43 @@ export class Engine {
 
     const r = this.settle(item, log, result);
     if (r.sent) this.queueReply(a, item);
+    this.store.changed();
+    return r.stop;
+  }
+
+  /* ───────────── 메시지 자동 응답 ───────────── */
+
+  private async sendRuleItem(item: QueueItem, log: DeliveryLog | undefined): Promise<boolean> {
+    const db = this.db;
+    const removeItem = () => {
+      db.queue = db.queue.filter((q) => q.id !== item.id);
+    };
+    const rule = db.messageRules.find((r) => `mr:${r.id}` === item.automationId);
+    // 규칙을 끄거나 지웠거나, 팬이 반응한 지 24시간이 지났으면 보내지 않아요
+    const why = !log || !rule || !rule.enabled ? "자동 응답을 끄거나 지워서 보내지 않았어요" : !this.inWindow(item.userId) ? "마지막 반응 뒤 24시간이 지나 보내지 않았어요 (인스타그램 규칙)" : null;
+    if (why || !log || !rule) {
+      removeItem();
+      if (log) {
+        log.status = "skipped";
+        log.error = why ?? undefined;
+      }
+      this.store.changed();
+      return false;
+    }
+    const { base, track } = this.opts.trackingBase();
+    const link = makeLinkBuilder(base, track, this.opts.assetBase?.() ?? base);
+    const msg = buildMessage({ format: "text", text: rule.text, buttons: rule.buttons, cards: [] }, log.id, link, [], {
+      username: item.username,
+      seed: `${rule.id}:${item.userId}`,
+    });
+    log.links = Object.fromEntries(rule.buttons.filter((x) => x.url).map((x) => [x.id, x.url]));
+    let result;
+    try {
+      result = await this.gateway().sendDirect(item.userId, msg, { deliveryId: log.id, userId: item.userId, username: item.username });
+    } catch (e) {
+      result = { ok: false as const, error: `발송 오류: ${(e as Error).message}`, retryable: true };
+    }
+    const r = this.settle(item, log, result, this.inWindow(item.userId));
     this.store.changed();
     return r.stop;
   }
