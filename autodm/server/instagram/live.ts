@@ -21,6 +21,11 @@ class GraphError extends Error {
   }
 }
 
+/** 인스타그램 응답을 기다리는 최대 시간 — 응답이 멈춰도 발송 전체가 멈추지 않게 */
+const TIMEOUT_MS = 15_000;
+const timeout = () => AbortSignal.timeout(TIMEOUT_MS);
+const isTimeout = (e: unknown) => e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError");
+
 async function graph<T>(
   token: string,
   method: "GET" | "POST",
@@ -37,6 +42,7 @@ async function graph<T>(
       ...(body ? { "Content-Type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
+    signal: timeout(),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: GraphError["info"] } & T;
   if (!res.ok || json.error) throw new GraphError(json.error ?? { message: `HTTP ${res.status}` });
@@ -132,6 +138,8 @@ export class LiveGateway implements Gateway {
       });
       return { ok: true, messageId: res.message_id };
     } catch (e) {
+      // 응답이 늦었을 뿐 이미 전송됐을 수 있어요 → 같은 DM이 두 번 가지 않게 다시 보내지 않아요
+      if (isTimeout(e)) return { ok: false, error: "인스타그램 응답이 늦어 전송 여부를 알 수 없어요 (중복 발송을 막으려고 다시 보내지 않았어요)", retryable: false };
       return fail(e);
     }
   }
@@ -171,8 +179,9 @@ export class LiveGateway implements Gateway {
     }
   }
 
-  async fetchProfile(): Promise<IGProfile> {
-    if (unifiedLogin()) return this.fetchProfileUnified();
+  /** preferId: 공유한 계정이 여러 개면 이 계정을 먼저 골라요 (다시 연동할 때 지금 계정) */
+  async fetchProfile(preferId?: string): Promise<IGProfile> {
+    if (unifiedLogin()) return this.fetchProfileUnified(preferId);
     const me = await graph<{
       user_id?: string;
       id: string;
@@ -196,7 +205,7 @@ export class LiveGateway implements Gateway {
    * 통합 로그인: 토큰의 /me 는 인스타그램 계정이 아니라 비즈니스 시스템 사용자예요.
    * 로그인할 때 공유한 인스타그램 계정을 /me/assigned_instagram_accounts 에서 찾아요.
    */
-  private async fetchProfileUnified(): Promise<IGProfile> {
+  private async fetchProfileUnified(preferId?: string): Promise<IGProfile> {
     let igId = this.igUserId();
     if (!igId) {
       const res = await graph<{ data?: { id: string; username?: string }[] }>(
@@ -205,10 +214,11 @@ export class LiveGateway implements Gateway {
         "/me/assigned_instagram_accounts",
         { fields: "id,username" },
       );
-      const first = res.data?.[0];
+      const list = res.data ?? [];
+      const first = list.find((x) => x.id === preferId) ?? list[0];
       if (!first) throw new Error("연동할 인스타그램 계정을 찾지 못했어요. 로그인할 때 인스타그램 계정을 선택(공유)해 주세요");
-      if ((res.data?.length ?? 0) > 1)
-        console.warn(`[oauth] 공유된 인스타그램 계정이 ${res.data!.length}개예요. 첫 번째(@${first.username ?? first.id})로 연동해요`);
+      if (list.length > 1)
+        console.warn(`[oauth] 공유된 인스타그램 계정이 ${list.length}개예요. @${first.username ?? first.id}(으)로 연동해요`);
       igId = first.id;
     }
     const p = await graph<{
@@ -313,7 +323,7 @@ export async function exchangeCode(code: string, redirectUri: string): Promise<{
     u.searchParams.set("client_secret", config.igAppSecret);
     u.searchParams.set("redirect_uri", redirectUri);
     u.searchParams.set("code", code);
-    const res = (await (await fetch(u)).json()) as {
+    const res = (await (await fetch(u, { signal: timeout() })).json()) as {
       access_token?: string;
       expires_in?: number;
       error?: { message?: string };
@@ -328,7 +338,7 @@ export async function exchangeCode(code: string, redirectUri: string): Promise<{
     redirect_uri: redirectUri,
     code,
   });
-  const res = await fetch("https://api.instagram.com/oauth/access_token", { method: "POST", body: form });
+  const res = await fetch("https://api.instagram.com/oauth/access_token", { method: "POST", body: form, signal: timeout() });
   const short = (await res.json()) as { access_token?: string; error_message?: string };
   if (!short.access_token) throw new Error(short.error_message ?? "토큰 발급 실패");
   // 장기 토큰(60일)으로 교환
@@ -336,7 +346,7 @@ export async function exchangeCode(code: string, redirectUri: string): Promise<{
   u.searchParams.set("grant_type", "ig_exchange_token");
   u.searchParams.set("client_secret", config.igAppSecret);
   u.searchParams.set("access_token", short.access_token);
-  const long = (await (await fetch(u)).json()) as { access_token?: string; expires_in?: number };
+  const long = (await (await fetch(u, { signal: timeout() })).json()) as { access_token?: string; expires_in?: number };
   if (!long.access_token) return { token: short.access_token, expiresIn: 3600 };
   return { token: long.access_token, expiresIn: long.expires_in ?? 60 * 24 * 3600 };
 }
@@ -347,7 +357,7 @@ export async function refreshToken(token: string): Promise<{ token: string; expi
   const u = new URL("https://graph.instagram.com/refresh_access_token");
   u.searchParams.set("grant_type", "ig_refresh_token");
   u.searchParams.set("access_token", token);
-  const res = (await (await fetch(u)).json()) as { access_token?: string; expires_in?: number };
+  const res = (await (await fetch(u, { signal: timeout() })).json()) as { access_token?: string; expires_in?: number };
   return res.access_token ? { token: res.access_token, expiresIn: res.expires_in ?? 0 } : null;
 }
 

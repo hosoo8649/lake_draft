@@ -1,6 +1,9 @@
 import "dotenv/config";
 import path from "node:path";
 
+// 날짜별 통계(최근 7일 추이 등)를 한국 시간 기준으로 나눠요. 서버(VPS)는 보통 UTC라서 따로 정하지 않으면 9시간씩 밀려요
+if (!process.env.TZ) process.env.TZ = "Asia/Seoul";
+
 const num = (v: string | undefined, d: number) => (v && !Number.isNaN(Number(v)) ? Number(v) : d);
 
 export const config = {
@@ -9,6 +12,11 @@ export const config = {
   host: process.env.HOST ?? "127.0.0.1",
   /** 바깥(터널·다른 기기)에서 접속할 때 쓰는 관리자 비밀번호. 비우면 자동으로 만들어 콘솔에 보여 줘요 */
   adminPassword: process.env.ADMIN_PASSWORD ?? "",
+  /**
+   * 이 컴퓨터의 브라우저(localhost)에서는 로그인 없이 열기. 서버(VPS)에서는 false로 두세요 —
+   * 프록시가 주소 정보를 바꾸면 바깥 요청도 localhost처럼 보일 수 있어요.
+   */
+  localBypass: (process.env.ADMIN_LOCAL_BYPASS ?? "true").toLowerCase() !== "false",
   /** 데이터 파일 경로 */
   dataFile: path.resolve(process.env.DATA_FILE ?? "data/db.json"),
   /** Meta(Instagram) 앱 설정 — 비어 있으면 데모 모드로만 동작 */

@@ -817,7 +817,12 @@ export function AutomationWizardPage({ mode }: { mode: "create" | "edit" }) {
                   danger: true,
                 });
                 if (!ok) return;
-                await api(`/templates/${t.id}`, { method: "DELETE" });
+                try {
+                  await api(`/templates/${t.id}`, { method: "DELETE" });
+                } catch (e) {
+                  onError(e);
+                  return;
+                }
                 if (draft.templateId === t.id) setDraft((d) => ({ ...d, templateId: null }));
                 void templates.reload();
                 toast("템플릿을 삭제했어요");

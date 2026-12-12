@@ -412,6 +412,8 @@ function CardEditor(props: {
           : [emptyButton("자세히 보기", url)],
       }));
       setFillUrl("");
+    } catch (e) {
+      onError(e);
     } finally {
       setBusy(false);
     }

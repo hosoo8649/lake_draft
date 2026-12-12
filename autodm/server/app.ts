@@ -3,19 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { uid } from "../shared/factory";
-import { DAY, HOUR, LIMITS, MESSAGING_WINDOW_MS } from "../shared/limits";
+import { DAY, HOUR, LIMITS, MESSAGING_WINDOW_MS, RETENTION_OPTIONS } from "../shared/limits";
 import type { Broadcast, DMButton, Post, Settings } from "../shared/types";
 import { glen, isPublicHttpsUrl, normalizeUrl, validateMessage } from "../shared/validation";
 import { AiError, aiAvailable, generateVariants } from "./ai";
 import { Notifier, isEmail, mailCreds, mailError, publicSettings, type SendMail } from "./notify";
-import { IG_SCOPES, config, liveConfigured } from "./config";
+import { IG_SCOPES, config, liveConfigured, unifiedLogin } from "./config";
 import { Engine } from "./engine/engine";
 import { DEMO_PROFILE, DemoGateway, randomSampleComment, seedDemo } from "./instagram/demo";
 import type { Gateway } from "./instagram/gateway";
 import { LiveGateway, authorizeUrl, exchangeCode, refreshToken, subscribeWebhooks } from "./instagram/live";
 import { dispatchWebhook, verifySignature, type WebhookPayload } from "./instagram/webhook";
 import { createAuth } from "./auth";
+import { readMeta } from "./linkMeta";
 import { fetchPublic } from "./safeFetch";
+import { archivedStats, pruneRecords } from "./retention";
 import { HttpError, Services } from "./services";
 import { emptyDB, type Store } from "./store";
 import { homeSummary, publicAccount, toView } from "./views";
@@ -30,7 +32,8 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     () => db().account?.igUserId,
   );
   const gateway = (): Gateway => (db().account?.mode === "live" ? liveGw : demoGw);
-  const publicBase = () => (db().settings.publicBaseUrl || config.publicBaseUrl).replace(/\/$/, "");
+  // .env의 PUBLIC_BASE_URL이 있으면 그게 우선이에요 (예전에 저장한 터널 주소가 서버 도메인을 덮어쓰지 않게)
+  const publicBase = () => (config.publicBaseUrl || db().settings.publicBaseUrl).replace(/\/$/, "");
 
   /** 계정을 바꾸거나 해지해도 남기는 것: 템플릿·내 링크·답글 모음·설정 */
   const keepLibrary = () => {
@@ -61,6 +64,15 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
 
   const app = express();
   app.disable("x-powered-by");
+  // 기본 보안 헤더: 다른 사이트 안에 넣어 보여 주기 금지, 파일 종류 추측 금지, 주소 전달 최소화
+  app.use((req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    res.setHeader("Referrer-Policy", "same-origin");
+    if (req.path.startsWith("/api/")) res.setHeader("Cache-Control", "no-store");
+    next();
+  });
   const auth = createAuth(store);
 
   /* ───────────── 웹훅 (원본 바디로 서명 확인) ───────────── */
@@ -83,12 +95,19 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
       return;
     }
     res.sendStatus(200); // 인스타그램에는 바로 응답하고 처리는 이어서
+    // 실제 계정을 연동한 동안에만, 그 계정의 이벤트만 처리해요 (데모·해지 뒤나 예전 계정의 이벤트는 버려요)
+    const acc = db().account;
+    if (acc?.mode !== "live" || !acc.igUserId) return;
     try {
       const payload = JSON.parse(raw.toString("utf8")) as WebhookPayload;
       await dispatchWebhook(payload, engine, async (id) => {
-        const known = db().comments.find((c) => c.userId === id)?.username;
+        // 댓글은 보관 기간이 지나면 지워서, 남아 있는 다른 기록에서도 찾아요
+        const known =
+          db().comments.find((c) => c.userId === id)?.username ||
+          db().contacts[id]?.username ||
+          db().deliveries.find((d) => d.userId === id && d.username)?.username;
         return known ?? "";
-      });
+      }, acc.igUserId);
       void engine.tick();
     } catch (e) {
       console.error("[webhook]", e);
@@ -140,6 +159,8 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     const state = crypto.randomBytes(16).toString("hex");
     db().oauthState = state;
     db().oauthReturn = startOrigin(req);
+    // "다른 계정으로 연동하기"에서만 계정을 바꿀 수 있어요 (다시 연동하다 다른 계정을 고르면 데이터를 지키려고 막아요)
+    db().oauthSwitch = req.query.switch === "1";
     store.changed();
     res.redirect(authorizeUrl(redirectUri(), state, IG_SCOPES, req.query.force === "1"));
   });
@@ -157,10 +178,20 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     try {
       const { token, expiresIn } = await exchangeCode(code.replace(/#_$/, ""), redirectUri());
       const prev = db().account;
+      const wasLive = prev?.mode === "live" && !!prev.igUserId;
       const tmpGw = new LiveGateway(() => token, () => undefined);
-      const profile = await tmpGw.fetchProfile();
-      // 데모에서 넘어오거나 다른 계정으로 연동하면 이전 자동화·기록은 비워요 (같은 계정 재연동은 유지)
-      if (!prev || prev.mode !== "live" || prev.igUserId !== profile.igUserId) {
+      // 공유한 계정이 여러 개면 지금 연동된 계정을 먼저 골라요
+      const profile = await tmpGw.fetchProfile(wasLive ? prev!.igUserId : undefined);
+      const otherAccount = wasLive && prev!.igUserId !== profile.igUserId;
+      if (otherAccount && !db().oauthSwitch) {
+        // 다시 연동하다 다른 계정이 선택됐어요 → 지금 자동화·기록을 지키려고 바꾸지 않아요
+        db().oauthState = undefined;
+        store.changed();
+        res.redirect(webUrl(`/connect?error=other_account&account=${encodeURIComponent(profile.username)}`));
+        return;
+      }
+      // 데모에서 넘어오거나 "다른 계정으로 연동하기"로 바꾸면 이전 자동화·기록은 비워요 (같은 계정 재연동은 유지)
+      if (!wasLive || otherAccount) {
         store.reset({ ...emptyDB(), ...keepLibrary() });
       }
       db().account = {
@@ -200,7 +231,11 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
       account: publicAccount(db().account),
       settings: publicSettings(db().settings),
       liveAvailable: liveConfigured(),
+      unifiedLogin: unifiedLogin(),
       publicBaseUrl: publicBase(),
+      publicBaseFromEnv: !!config.publicBaseUrl,
+      sendingHold: engine.sendingHold(),
+      optOutCount: Object.keys(db().optOuts).length,
       webhookUrl: publicBase() ? `${publicBase()}/webhooks/instagram` : "",
       redirectUri: publicBase() ? redirectUri() : "",
       aiAvailable: aiAvailable(),
@@ -214,6 +249,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
+      "X-Accel-Buffering": "no", // nginx 등이 이벤트를 모아 두지 않게
     });
     res.write("retry: 2000\n\n");
     let t: NodeJS.Timeout | null = null;
@@ -362,15 +398,8 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
   api.get("/link-preview", async (req, res) => {
     const url = String(req.query.url ?? "");
     try {
-      const html = await fetchPublic(url);
-      const meta = (p: string) =>
-        html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${p}["'][^>]+content=["']([^"']+)["']`, "i"))?.[1] ??
-        html.match(new RegExp(`<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${p}["']`, "i"))?.[1];
-      res.json({
-        title: meta("og:title") ?? html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim() ?? "",
-        description: meta("og:description") ?? meta("description") ?? "",
-        image: meta("og:image") ?? "",
-      });
+      const html = (await fetchPublic(url)).slice(0, 64 * 1024);
+      res.json(readMeta(html));
     } catch {
       res.json({ title: "", description: "", image: "" });
     }
@@ -409,7 +438,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     }
     if (typeof body.publicBaseUrl === "string") {
       const v = body.publicBaseUrl.trim().replace(/\/$/, "");
-      if (v && !isPublicHttpsUrl(v)) throw new HttpError(400, "공개 주소는 https:// 로 시작하는 주소로 넣어 주세요 (예: https://xxxx.trycloudflare.com)");
+      if (v && !isPublicHttpsUrl(v)) throw new HttpError(400, "공개 주소는 https:// 로 시작하는 주소로 넣어 주세요 (예: https://dm.내도메인.com)");
       s.publicBaseUrl = v;
     }
     // 안전 장치: 답글 간격·시간당 답글 수·DM 나눠 보내기
@@ -425,6 +454,12 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     s.replyDelayMaxSec = dMax;
     if (body.replyPerHour !== undefined) s.replyPerHour = int(body.replyPerHour, 1, 200, "시간당 최대 답글 수는 1부터 200 사이의 정수로 넣어 주세요");
     if (typeof body.dmSpread === "boolean") s.dmSpread = body.dmSpread;
+    if (body.retentionDays !== undefined) {
+      const n = Number(body.retentionDays);
+      if (!RETENTION_OPTIONS.some((x) => x === n)) throw new HttpError(400, "기록 보관 기간을 다시 골라 주세요");
+      s.retentionDays = n;
+      cleanUp();
+    }
     // 직접 답글을 다시 켜면 자동 멈춤 표시를 지워요
     if (body.replyPaused === false) s.risk.autoPausedReplies = false;
     if (body.alerts && typeof body.alerts === "object") patchAlerts(s, body.alerts);
@@ -513,7 +548,7 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
   const audience = () => {
     const t = now();
     return Object.values(db().contacts)
-      .filter((c) => engine.inWindow(c.userId, t))
+      .filter((c) => engine.inWindow(c.userId, t) && !engine.optedOut(c.userId))
       .sort((a, b) => b.lastInboundAt - a.lastInboundAt)
       .map((c) => ({ ...c, expiresAt: c.lastInboundAt + MESSAGING_WINDOW_MS }));
   };
@@ -528,13 +563,14 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     res.json(
       [...db().broadcasts].reverse().map((b) => {
         const mine = ds.filter((d) => d.automationId === `bc:${b.id}`);
+        const old = archivedStats(db(), `bc:${b.id}`);
         return {
           ...b,
-          sent: mine.filter((d) => d.status === "sent").length,
-          failed: mine.filter((d) => d.status === "failed").length,
-          skipped: mine.filter((d) => d.status === "skipped").length,
+          sent: mine.filter((d) => d.status === "sent").length + old.sent,
+          failed: mine.filter((d) => d.status === "failed").length + old.failed,
+          skipped: mine.filter((d) => d.status === "skipped").length + old.skipped,
           pending: mine.filter((d) => d.status === "queued" || d.status === "retrying").length,
-          clicks: db().clicks.filter((c) => c.automationId === `bc:${b.id}`).length,
+          clicks: db().clicks.filter((c) => c.automationId === `bc:${b.id}`).length + old.clicks,
         };
       }),
     );
@@ -750,14 +786,28 @@ export function createApp(store: Store, opts: { now?: () => number; sendMail?: S
     store.changed();
   }
 
+  /** 보관 기간이 지난 기록 정리 (데모의 가상 기록은 그대로 둬요) */
+  function cleanUp() {
+    if (db().account?.mode !== "live") return;
+    try {
+      const n = pruneRecords(store, now());
+      if (n) console.log(`[retention] 보관 기간이 지난 기록 ${n}건을 정리했어요`);
+    } catch (e) {
+      console.error("[retention]", e); // 정리에 실패해도 발송은 계속해요
+    }
+  }
+
   function start() {
+    cleanUp();
     void engine.resumeBatches().catch((e) => console.error("[batch resume]", e));
     const t1 = setInterval(() => void engine.tick().catch((e) => console.error("[tick]", e)), 1000);
     const t2 = setInterval(() => void refreshTokenIfNeeded(), 6 * HOUR);
     void refreshTokenIfNeeded();
+    const t3 = setInterval(cleanUp, HOUR);
     return () => {
       clearInterval(t1);
       clearInterval(t2);
+      clearInterval(t3);
     };
   }
 

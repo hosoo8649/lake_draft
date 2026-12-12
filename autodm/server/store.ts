@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { config } from "./config";
-import { DEFAULT_RATE_LIMIT_PER_HOUR, SAFETY_DEFAULTS } from "../shared/limits";
+import { DEFAULT_RATE_LIMIT_PER_HOUR, DEFAULT_RETENTION_DAYS, SAFETY_DEFAULTS } from "../shared/limits";
 import type {
   AccountPublic,
   Automation,
@@ -21,6 +21,7 @@ import type {
   Settings,
   Template,
 } from "../shared/types";
+import { emptyArchive, type Archive } from "./retention";
 
 export interface AccountPrivate extends AccountPublic {
   accessToken?: string;
@@ -72,8 +73,14 @@ export interface DB {
   /** 직접 반응한 팬 (단체 DM 24시간 판단용) */
   contacts: Record<Id, Contact>;
   broadcasts: Broadcast[];
+  /** 보관 기간이 지나 정리한 기록에서 남긴 최소 정보 (통계 합계·중복 방지·버튼 링크) */
+  archive: Archive;
+  /** 수신 거부한 팬 { 고유 번호: 거부한 시각 } — 보관 기간이 지나도 지우지 않아요 */
+  optOuts: Record<Id, number>;
   /** Instagram 로그인 보안 확인 값 */
   oauthState?: string;
+  /** "다른 계정으로 연동하기"로 시작한 로그인인지 */
+  oauthSwitch?: boolean;
   /** Instagram 로그인 뒤 돌아갈 화면 주소 */
   oauthReturn?: string;
   /** 바깥(터널)에서 접속할 때 쓰는 관리자 비밀번호·세션 키 */
@@ -104,43 +111,71 @@ export function emptyDB(): DB {
       replyDelayMaxSec: SAFETY_DEFAULTS.replyDelayMaxSec,
       replyPerHour: SAFETY_DEFAULTS.replyPerHour,
       dmSpread: SAFETY_DEFAULTS.dmSpread,
+      retentionDays: DEFAULT_RETENTION_DAYS,
       risk: { signals: [] },
       alerts: { email: false, gmailUser: "", to: "" },
     },
     contacts: {},
     broadcasts: [],
+    archive: emptyArchive(),
+    optOuts: {},
     demo: { fans: [], inbox: [], replies: [] },
     retiredCodes: [],
     recentReplies: {},
   };
 }
 
+function restrict(file: string) {
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    /* Windows 등에서는 무시 */
+  }
+}
+
 export class Store {
   db: DB;
   private timer: NodeJS.Timeout | null = null;
   private listeners = new Set<() => void>();
+  private lastBackup = 0;
+  /** 마지막 저장 실패 (디스크 가득 참·권한 등) — 화면 안내용 */
+  saveError: string | null = null;
 
   constructor(private file: string | null) {
     this.db = file ? this.load(file) : emptyDB();
   }
 
   private load(file: string): DB {
-    if (!fs.existsSync(file)) return emptyDB();
-    const raw = fs.readFileSync(file, "utf8");
-    try {
-      const parsed = JSON.parse(raw) as Partial<DB>;
-      const base = emptyDB();
-      const settings = { ...base.settings, ...parsed.settings };
-      if (!settings.risk?.signals) settings.risk = { signals: [] };
-      settings.alerts = { ...base.settings.alerts, ...settings.alerts };
-      return { ...base, ...parsed, settings };
-    } catch (e) {
-      // 파일이 깨졌으면 덮어쓰기 전에 따로 보관해 둬요 (토큰·자동화·기록을 잃지 않도록)
-      const backup = `${file}.corrupt-${Date.now()}`;
-      fs.copyFileSync(file, backup);
-      console.error(`\n  ⚠ 데이터 파일을 읽지 못했어요 (${(e as Error).message}). 원본을 ${backup} 에 보관하고 빈 상태로 시작해요.\n`);
-      return emptyDB();
+    const bak = `${file}.bak`;
+    if (!fs.existsSync(file)) {
+      // 저장하다 꺼진 경우: 직전 백업이 있으면 그걸로 시작해요
+      if (!fs.existsSync(bak)) return emptyDB();
+      console.warn(`\n  ⚠ 데이터 파일이 없어 직전 백업(${bak})으로 시작해요.\n`);
+      return this.parse(fs.readFileSync(bak, "utf8"));
     }
+    restrict(file);
+    try {
+      return this.parse(fs.readFileSync(file, "utf8"));
+    } catch (e) {
+      // 파일이 깨졌으면 따로 보관하고 직전 백업으로 시작해요. 백업도 없으면 빈 상태로 시작하지 않고 멈춰요
+      // (빈 상태로 시작하면 연동이 조용히 끊긴 채로 덮어써져요)
+      const broken = `${file}.corrupt-${Date.now()}`;
+      fs.copyFileSync(file, broken);
+      if (fs.existsSync(bak)) {
+        console.error(`\n  ⚠ 데이터 파일을 읽지 못했어요 (${(e as Error).message}). 원본은 ${broken}에 보관하고 직전 백업으로 시작해요.\n`);
+        return this.parse(fs.readFileSync(bak, "utf8"));
+      }
+      throw new Error(`데이터 파일을 읽지 못했어요 (${(e as Error).message}). 원본을 ${broken}에 보관했어요. 파일을 고치거나 지운 뒤 다시 켜 주세요`);
+    }
+  }
+
+  private parse(raw: string): DB {
+    const parsed = JSON.parse(raw) as Partial<DB>;
+    const base = emptyDB();
+    const settings = { ...base.settings, ...parsed.settings };
+    if (!settings.risk?.signals) settings.risk = { signals: [] };
+    settings.alerts = { ...base.settings.alerts, ...settings.alerts };
+    return { ...base, ...parsed, settings };
   }
 
   /** 변경 후 호출 — 디스크에 모아서 저장하고 구독자에게 알림 */
@@ -150,16 +185,42 @@ export class Store {
     if (this.timer) return;
     this.timer = setTimeout(() => {
       this.timer = null;
-      this.flush();
+      try {
+        this.flush();
+      } catch (e) {
+        // 디스크가 가득 찼거나 다른 프로그램이 파일을 잡고 있어도 서버는 계속 돌고, 5초 뒤 다시 저장해요
+        this.saveError = (e as Error).message;
+        console.error("[store] 데이터 파일을 저장하지 못했어요 — 5초 뒤 다시 시도해요:", this.saveError);
+        this.timer = setTimeout(() => {
+          this.timer = null;
+          this.changed();
+        }, 5000);
+      }
     }, 250);
   }
 
+  /** 디스크에 저장 — 임시 파일에 다 쓰고 디스크에 확실히 남긴 뒤 바꿔치기해요 (도중에 꺼져도 파일이 깨지지 않게) */
   flush(): void {
     if (!this.file) return;
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.db));
+    // 토큰·비밀번호가 들어 있어서 이 계정만 읽을 수 있게 만들어요 (Windows에서는 무시돼요)
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeSync(fd, JSON.stringify(this.db));
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    // 10분마다 직전 파일을 백업으로 남겨요 (파일이 깨지면 여기서 다시 시작)
+    const now = Date.now();
+    if (now - this.lastBackup > 10 * 60_000 && fs.existsSync(this.file)) {
+      fs.copyFileSync(this.file, `${this.file}.bak`);
+      restrict(`${this.file}.bak`);
+      this.lastBackup = now;
+    }
     fs.renameSync(tmp, this.file);
+    this.saveError = null;
   }
 
   subscribe(fn: () => void): () => void {

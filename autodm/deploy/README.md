@@ -154,6 +154,9 @@ ssh -i 키파일 ubuntu@공인IP "sudo cat /var/lib/caroldm/db.json" > caroldm-b
 
 ## 부록 A. PC 데이터 옮기기 (선택)
 
+> **먼저 PC의 캐롤DM과 cloudflared를 꺼 주세요.** 같은 데이터로 PC와 서버가 함께 돌면 같은 팬에게 DM이 두 번 가요. 캐롤DM은 한 컴퓨터 안에서는 두 번 켜지지 않게 막지만, 다른 컴퓨터끼리는 막을 수 없어요.
+> 옮긴 뒤에는 서버의 `PUBLIC_BASE_URL`이 PC 때 설정 화면에 넣은 터널 주소보다 우선이라, DM 버튼 링크도 새 주소로 나가요.
+
 PC의 `autodm` 폴더에서 (PowerShell·터미널):
 
 ```bash

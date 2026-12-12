@@ -12,8 +12,8 @@ export class ApiError extends Error {
 
 /* ───────────── 서버 연결 상태 ───────────── */
 
-/** 서버(PC의 캐롤DM)에 닿지 않을 때 보여 줄 말 */
-export const OFFLINE_MESSAGE = "캐롤DM 서버에 연결하지 못했어요. PC에서 캐롤DM이 켜져 있는지 확인해 주세요";
+/** 캐롤DM 서버에 닿지 않을 때 보여 줄 말 */
+export const OFFLINE_MESSAGE = "캐롤DM 서버에 연결하지 못했어요. 캐롤DM 서버가 켜져 있는지 확인해 주세요";
 
 let offline = false;
 const connListeners = new Set<(offline: boolean) => void>();
@@ -111,15 +111,38 @@ function startHeartbeat() {
 function ensureSource() {
   startHeartbeat();
   if (source || typeof EventSource === "undefined") return;
-  source = new EventSource("/api/events");
-  source.onmessage = () => {
+  const es = new EventSource("/api/events");
+  source = es;
+  let dropped = false;
+  es.onmessage = () => {
     for (const l of listeners) l();
   };
-  source.onopen = () => setOffline(false);
-  // 실시간 연결이 끊기면 서버가 꺼졌는지 바로 확인해요
-  source.onerror = async () => {
-    if (!(await serverUp())) setOffline(true);
+  es.onopen = () => {
+    setOffline(false);
+    // 끊겼다 다시 이어졌으면 그동안 놓친 변경을 불러와요
+    if (dropped) for (const l of listeners) l();
+    dropped = false;
   };
+  // 실시간 연결이 끊기면 서버가 꺼졌는지 바로 확인해요
+  es.onerror = async () => {
+    dropped = true;
+    if (!(await serverUp())) {
+      setOffline(true);
+      return;
+    }
+    // 서버는 켜져 있는데 브라우저가 연결을 완전히 닫았으면(로그인 만료·프록시 오류 등) 잠시 뒤 새로 맺어요
+    if (es.readyState === EventSource.CLOSED && source === es) {
+      source = null;
+      setTimeout(() => {
+        if (listeners.size) ensureSource();
+      }, 3000);
+    }
+  };
+}
+
+/** 방금 바꾼 내용을 화면 전체에 바로 반영해요 (실시간 연결이 늦거나 끊겨도) */
+export function refreshLive(): void {
+  for (const l of listeners) l();
 }
 
 export function onServerChange(fn: Listener): () => void {
@@ -136,19 +159,34 @@ export function useApi<T>(path: string | null, opts: { live?: boolean } = { live
   const pathRef = useRef(path);
   pathRef.current = path;
 
+  // 불러오는 중에 또 요청이 오면 끝난 뒤 한 번만 더 불러와요 (변경 알림이 몰려도 요청이 쌓이지 않고, 늦게 온 예전 응답이 최신을 덮지 않게)
+  const busy = useRef(false);
+  const again = useRef(false);
   const reload = useCallback(async () => {
-    const p = pathRef.current;
-    if (!p) return;
+    if (busy.current) {
+      again.current = true;
+      return;
+    }
+    busy.current = true;
     try {
-      const d = await api<T>(p);
-      if (pathRef.current === p) {
-        setData(d);
-        setError(null);
-      }
-    } catch (e) {
-      if (pathRef.current === p) setError(e as ApiError);
+      do {
+        again.current = false;
+        const p = pathRef.current;
+        if (!p) return;
+        try {
+          const d = await api<T>(p);
+          if (pathRef.current === p) {
+            setData(d);
+            setError(null);
+          }
+        } catch (e) {
+          if (pathRef.current === p) setError(e as ApiError);
+        } finally {
+          if (pathRef.current === p) setLoading(false);
+        }
+      } while (again.current);
     } finally {
-      if (pathRef.current === p) setLoading(false);
+      busy.current = false;
     }
   }, []);
 

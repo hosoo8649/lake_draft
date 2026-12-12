@@ -29,6 +29,7 @@ import {
 } from "../shared/validation";
 import type { Engine } from "./engine/engine";
 import type { Gateway } from "./instagram/gateway";
+import { archivedStats } from "./retention";
 import type { Store } from "./store";
 
 export class HttpError extends Error {
@@ -101,8 +102,11 @@ export class Services {
     if (!s || typeof s.at !== "number" || !Number.isFinite(s.at)) return ["예약 시각을 골라 주세요"];
     const now = this.now();
     if (s.at <= now) return ["예약 시각은 지금 이후로 골라 주세요"];
-    const limit = Math.min(now, earliestHeld ?? now) + LIMITS.scheduleMaxDays * DAY;
-    if (s.at > limit + 30 * MINUTE)
+    const step = LIMITS.scheduleStepMinutes * MINUTE;
+    const raw = Math.min(now, earliestHeld ?? now) + LIMITS.scheduleMaxDays * DAY;
+    // 모아 둔 댓글이 있으면 7일이 넘기 전 30분 단위로 내려요 (7일이 지난 댓글에는 DM을 보낼 수 없어요)
+    const limit = earliestHeld && earliestHeld < now ? Math.floor((raw - 1) / step) * step : raw + step;
+    if (s.at > limit)
       return earliestHeld && earliestHeld < now
         ? ["모아 둔 댓글이 7일이 지나면 DM을 보낼 수 없어요. 더 이른 시각으로 골라 주세요"]
         : [`예약은 ${LIMITS.scheduleMaxDays}일 뒤까지 정할 수 있어요`];
@@ -385,7 +389,7 @@ export class Services {
   templateSuggestion(): { dm: DMContent; extras: Extras; sent: number } | null {
     let best: { a: Automation; sent: number } | null = null;
     for (const a of this.db.automations) {
-      const sent = this.db.deliveries.filter((d) => d.automationId === a.id && d.status === "sent").length;
+      const sent = this.db.deliveries.filter((d) => d.automationId === a.id && d.status === "sent").length + archivedStats(this.db, a.id).sent;
       if (!best || sent > best.sent) best = { a, sent };
     }
     return best ? { dm: cloneDeep(best.a.dm), extras: cloneDeep(best.a.extras), sent: best.sent } : null;

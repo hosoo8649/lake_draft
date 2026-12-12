@@ -5,7 +5,9 @@ import { useNavigate } from "react-router-dom";
 import { ActionButton } from "seed-design/ui/action-button";
 import { Callout } from "seed-design/ui/callout";
 import { Switchmark } from "seed-design/ui/switch";
+import { RadioSelectBoxItem, RadioSelectBoxRadiomark, RadioSelectBoxRoot } from "seed-design/ui/select-box";
 import { List, ListButtonItem, ListDivider, ListSwitchItem } from "seed-design/ui/list";
+import { OTHER_COMMENT_DAYS, RETENTION_OPTIONS } from "@shared/limits";
 import type { Settings } from "@shared/types";
 import { isPublicHttpsUrl } from "@shared/validation";
 import { useConfirm, useErrorToast, useToast } from "../components/feedback";
@@ -36,7 +38,7 @@ export function SettingsPage() {
   if (!state) return <Loading />;
   const s = state.settings;
   // 공개 주소: 비우거나, https:// 로 시작하는 실제 주소만
-  const baseError = !base.trim() ? null : isPublicHttpsUrl(base.trim()) ? null : "https:// 로 시작하는 주소를 넣어 주세요 (예: https://xxxx.trycloudflare.com)";
+  const baseError = !base.trim() ? null : isPublicHttpsUrl(base.trim()) ? null : "https:// 로 시작하는 주소를 넣어 주세요 (예: https://dm.내도메인.com)";
 
   const patch = async (p: Partial<Settings>, msg?: string) => {
     try {
@@ -92,13 +94,22 @@ export function SettingsPage() {
           <MailAlertsSection />
         </div>
 
-        <Section title="공개 주소 (실제 인스타그램 연동용)" description="인스타그램 로그인 리디렉션·웹훅·버튼 클릭 추적에 쓰는 HTTPS 주소예요. PC에서는 cloudflared·ngrok 같은 터널 주소를 넣어요.">
+        <div id="retention" style={{ scrollMarginTop: 16 }}>
+          <RetentionSection />
+        </div>
+
+        <Section title="공개 주소 (실제 인스타그램 연동용)" description="인스타그램 연동 리디렉션·웹훅·버튼 클릭 추적에 쓰는 HTTPS 주소예요. 보통은 서버 .env의 PUBLIC_BASE_URL을 써요.">
           <VStack gap="x3">
+            {state.publicBaseFromEnv ? (
+              <Text textStyle="t4Regular" color="fg.neutralMuted">
+                서버 설정(.env의 PUBLIC_BASE_URL)으로 정해져 있어요: <span className="mono">{state.publicBaseUrl}</span>
+              </Text>
+            ) : (
             <HStack gap="x2" align="flex-end">
               <div style={{ flex: 1 }}>
                 <TextInput
                   label="공개 주소"
-                  placeholder="https://xxxx.trycloudflare.com"
+                  placeholder="https://dm.내도메인.com (PC에서는 터널 주소)"
                   value={base}
                   onChange={setBase}
                   error={baseError ?? undefined}
@@ -112,6 +123,7 @@ export function SettingsPage() {
                 저장
               </ActionButton>
             </HStack>
+            )}
             {state.publicBaseUrl && (
               <Callout
                 tone="neutral"
@@ -157,6 +169,60 @@ export function SettingsPage() {
   );
 }
 
+const RETENTION_LABEL: Record<number, string> = { 30: "30일", 90: "90일 (추천)", 180: "180일", 365: "1년", 0: "지우지 않기" };
+
+/** 기록 보관 — 기간이 지난 댓글·발송 기록은 최소 정보만 남기고 자동으로 지워요 */
+function RetentionSection() {
+  const { state, reload } = useAppState();
+  const toast = useToast();
+  const onError = useErrorToast();
+  const confirm = useConfirm();
+  const cur = state!.settings.retentionDays;
+
+  const change = async (next: number) => {
+    if (next === cur) return;
+    // 기간을 줄이면 바로 지워지고 되돌릴 수 없어서 한 번 더 물어봐요
+    if (next && (!cur || next < cur)) {
+      const ok = await confirm({
+        title: `${next === 365 ? "1년" : `${next}일`}이 지난 기록을 지울까요?`,
+        description: "기간이 지난 댓글과 발송 기록을 지금 바로 지워요. 지운 기록은 되돌릴 수 없어요. 통계 합계와 이미 보낸 DM의 버튼은 그대로예요.",
+        confirmLabel: "지우기",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    try {
+      await api("/settings", { method: "PATCH", body: { retentionDays: next } });
+      await reload();
+      toast(next ? "기록 보관 기간을 바꿨어요" : "기록을 자동으로 지우지 않아요", "positive");
+    } catch (e) {
+      onError(e);
+    }
+  };
+
+  return (
+    <Section title="기록 보관" description="기간이 지난 팬의 아이디, 댓글 내용, 발송 기록을 자동으로 지워요.">
+      <VStack gap="x3">
+        <RadioSelectBoxRoot aria-label="기록 보관 기간" value={String(cur)} onValueChange={(v) => void change(Number(v))}>
+          {RETENTION_OPTIONS.map((d) => (
+            <RadioSelectBoxItem key={d} value={String(d)} label={RETENTION_LABEL[d]} suffix={<RadioSelectBoxRadiomark />} />
+          ))}
+        </RadioSelectBoxRoot>
+        <Callout
+          tone="neutral"
+          title="지운 뒤에도 남는 것"
+          description="전송·읽음·클릭 합계, 이미 보낸 DM의 버튼 링크, 같은 사람에게 다시 보내지 않기 위한 고유 번호, 댓글 추첨 결과는 남아요."
+        />
+        {cur > 0 && (
+          <Text textStyle="t2Regular" color="fg.neutralSubtle">
+            자동화가 없는 게시물의 댓글은 {OTHER_COMMENT_DAYS}일만 보관해요.
+          </Text>
+        )}
+      </VStack>
+    </Section>
+  );
+}
+
 function AdminPasswordSection() {
   const info = useApi<{ password: string | null; fromEnv: boolean }>("/admin-password", { live: false });
   const [show, setShow] = useState(false);
@@ -166,7 +232,7 @@ function AdminPasswordSection() {
   return (
     <Section
       title="관리자 비밀번호"
-      description="이 PC의 브라우저에서는 필요 없어요. 터널 주소나 다른 기기에서 관리 화면을 열 때 이 비밀번호로 로그인해요."
+      description="캐롤DM 주소(도메인·터널)나 다른 기기에서 관리 화면을 열 때 이 비밀번호로 로그인해요. 캐롤DM을 켠 컴퓨터의 localhost에서는 필요 없을 수 있어요."
     >
       {info.data?.fromEnv ? (
         <Text textStyle="t4Regular" color="fg.neutralMuted">

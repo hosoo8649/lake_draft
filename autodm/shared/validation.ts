@@ -16,6 +16,13 @@ export function glen(s: string): number {
   return n;
 }
 
+/** {이름}은 받는 팬의 아이디로 바뀌어요 — 인스타그램 아이디는 최대 30자라 그만큼으로 셉니다 */
+const NAME_TOKENS = /\{이름\}|\{username\}|\[username\]/gi;
+const LONGEST_NAME = "x".repeat(30);
+export function sentLen(text: string): number {
+  return glen(text.replace(NAME_TOKENS, LONGEST_NAME));
+}
+
 /** 공백을 무시한 비교 키 — 매칭·중복·충돌 검사가 모두 같은 기준을 써요 ("링크 주세요" = "링크주세요") */
 export function keywordKey(s: string): string {
   return normalizeKeyword(s).replace(/\s/g, "");
@@ -129,9 +136,10 @@ export function validateMessage(m: DMMessage, rules: MessageRules): string[] {
   }
   if (!m.text.trim()) errs.push(`${p}DM 문구를 넣어 주세요`);
   if (glen(m.text) > LIMITS.dmText) errs.push(`${p}DM 문구는 ${LIMITS.dmText}자까지 쓸 수 있어요`);
+  else if (sentLen(m.text) > LIMITS.dmText) errs.push(`${p}{이름}이 긴 아이디(최대 30자)로 바뀌면 ${LIMITS.dmText}자를 넘어요. 문구를 조금 줄여 주세요`);
   const variants = (m.variants ?? []).filter((v) => v.trim());
   if (variants.length > MAX_VARIANTS) errs.push(`${p}다른 문구는 ${MAX_VARIANTS}개까지 넣을 수 있어요`);
-  if (variants.some((v) => glen(v) > LIMITS.dmText)) errs.push(`${p}다른 문구도 ${LIMITS.dmText}자까지 쓸 수 있어요`);
+  if (variants.some((v) => sentLen(v) > LIMITS.dmText)) errs.push(`${p}다른 문구도 ${LIMITS.dmText}자까지 쓸 수 있어요 ({이름}은 30자로 셉니다)`);
   if (m.buttons.length > rules.maxButtons) errs.push(`${p}버튼은 ${rules.maxButtons}개까지 넣을 수 있어요`);
   m.buttons.forEach((b) => {
     if (!b.title.trim()) errs.push(`${p}버튼 이름을 넣어 주세요`);
@@ -154,7 +162,7 @@ export function validateDM(dm: DMContent): string[] {
   );
   if (gate.enabled) {
     if (!gate.gateText.trim()) errs.push("팔로우 확인 DM 문구를 넣어 주세요");
-    if (glen(gate.gateText) > LIMITS.dmText) errs.push(`팔로우 확인 DM은 ${LIMITS.dmText}자까지예요`);
+    if (sentLen(gate.gateText) > LIMITS.dmText) errs.push(`팔로우 확인 DM은 ${LIMITS.dmText}자까지예요 ({이름}은 30자로 셉니다)`);
     if (!gate.gateButtonTitle.trim()) errs.push("팔로우 확인 버튼 이름을 넣어 주세요");
     if (glen(gate.gateButtonTitle) > LIMITS.buttonTitle) errs.push(`버튼 이름은 ${LIMITS.buttonTitle}자까지예요`);
     errs.push(

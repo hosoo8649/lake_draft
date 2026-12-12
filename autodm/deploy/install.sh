@@ -217,6 +217,10 @@ PORT=$PORT
 DATA_FILE=/var/lib/caroldm/db.json
 # 휴대폰·다른 PC에서 로그인할 때 쓰는 비밀번호
 ADMIN_PASSWORD=$(random 16)
+# 서버에서는 모든 접속에 비밀번호를 물어요 (localhost 무로그인 끄기)
+ADMIN_LOCAL_BYPASS=false
+# 날짜별 통계를 한국 시간으로
+TZ=Asia/Seoul
 # Meta 앱 웹훅 설정의 '확인 토큰'에 같은 값을 넣어요
 WEBHOOK_VERIFY_TOKEN=$(random 24)
 
@@ -238,6 +242,9 @@ EOF
 else
   info "기존 설정을 그대로 써요: /etc/caroldm/caroldm.env"
 fi
+# 예전에 만든 설정 파일에도 서버용 안전 설정을 넣어요 (직접 바꾼 값은 그대로)
+[ -z "$(get_env ADMIN_LOCAL_BYPASS)" ] && set_env ADMIN_LOCAL_BYPASS false
+[ -z "$(get_env TZ)" ] && set_env TZ Asia/Seoul
 set_env CAROLDM_DOMAIN "$DOMAIN"
 set_env CAROLDM_BRANCH "$BRANCH"
 set_env PUBLIC_BASE_URL "https://$DOMAIN"
@@ -268,6 +275,8 @@ ExecStart=/opt/caroldm/app/autodm/node_modules/.bin/tsx server/index.ts
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
+# 데이터 파일(토큰·비밀번호 포함)을 이 계정만 읽을 수 있게
+UMask=0077
 PrivateTmp=true
 ProtectSystem=full
 ProtectHome=true
@@ -306,6 +315,7 @@ $DOMAIN {
 	# 실시간 알림(/api/events)은 압축하지 않아야 바로바로 전달돼요
 	@compress not path /api/events
 	encode @compress zstd gzip
+	header Strict-Transport-Security "max-age=31536000"
 	reverse_proxy 127.0.0.1:$PORT
 }
 EOF

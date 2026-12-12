@@ -315,6 +315,8 @@ export interface Settings {
   replyPerHour: number;
   /** DM을 시간당 한도에 맞춰 고르게 나눠 보내기 (몰아서 보내지 않기) */
   dmSpread: boolean;
+  /** 댓글·발송 기록을 보관하는 기간 (일) — 지나면 통계 합계 등 최소 정보만 남기고 지워요. 0은 지우지 않기 */
+  retentionDays: number;
   /** 인스타그램 제한 신호 감지 상태 */
   risk: RiskState;
   /** 메일 알림 (Gmail) */

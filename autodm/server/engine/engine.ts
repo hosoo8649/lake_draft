@@ -1,9 +1,10 @@
 import { uid } from "../../shared/factory";
-import { DAY, HOUR, LIMITS, MESSAGING_WINDOW_MS, SAFETY_DEFAULTS, isCodeFormat, normalizeCode } from "../../shared/limits";
+import { DAY, HOUR, LIMITS, MESSAGING_WINDOW_MS, MINUTE, SAFETY_DEFAULTS, isCodeFormat, isOptOut, normalizeCode } from "../../shared/limits";
 import { replyPool } from "../../shared/presets";
 import type { Automation, Broadcast, Comment, Contact, DeliveryKind, DeliveryLog, DeliveryOrigin } from "../../shared/types";
 import { findConflicts, keywordHit } from "../../shared/validation";
-import type { Gateway, OutgoingMessage } from "../instagram/gateway";
+import type { Gateway, OutgoingMessage, SendResult } from "../instagram/gateway";
+import { archivedFans, archivedLink, archivedMain, archivedReached } from "../retention";
 import type { QueueItem, Store } from "../store";
 import {
   FOLLOW_CHECK_PREFIX,
@@ -25,6 +26,11 @@ const RECHECK_COOLDOWN = 30_000;
 /** 팔로우 여부를 확인하지 못했을 때 다시 시도하는 횟수·간격 */
 const FOLLOW_CHECK_RETRIES = 5;
 const FOLLOW_CHECK_DELAY = 60_000;
+/** 인스타그램이 발송을 막으면 DM을 모두 쉬는 시간 — 15분부터 막힐 때마다 두 배, 최대 1시간 */
+const HOLD_MIN = 15 * MINUTE;
+const HOLD_MAX = HOUR;
+/** 같은 버튼을 다시 눌러도 이 간격 안에는 클릭을 한 번만 세요 (링크 연타로 기록이 불어나지 않게) */
+const CLICK_DEDUPE_MS = HOUR;
 
 export interface EngineOptions {
   now?: () => number;
@@ -109,6 +115,7 @@ export class Engine {
 
   /** 이 자동화로 이미 DM을 받았거나 받을 예정인 사람인지 */
   alreadyReached(automationId: string, userId: string): boolean {
+    if (archivedReached(this.db, automationId, userId)) return true;
     return this.db.deliveries.some(
       (d) =>
         d.automationId === automationId &&
@@ -125,11 +132,14 @@ export class Engine {
     if (!pending.length) return;
     let post = this.db.posts.find((p) => p.id === postId);
     if (!post) {
-      post = (await this.gateway().fetchPost(postId)) ?? undefined;
-      if (post) this.db.posts.unshift(post);
+      const fetched = (await this.gateway().fetchPost(postId)) ?? undefined;
+      // 불러오는 동안 같은 게시물의 다른 댓글이 먼저 넣었을 수 있어요
+      post = this.db.posts.find((p) => p.id === postId) ?? fetched;
+      if (fetched && post === fetched) this.db.posts.unshift(fetched);
     }
     if (!post) return;
-    for (const a of pending) {
+    // 불러오는 동안 다른 게시물에 먼저 연결된 자동화는 건너뛰어요
+    for (const a of pending.filter((x) => x.nextPost && !x.postId)) {
       // 자동화를 만든 뒤에 올라온 게시물에 첫 댓글이 달리면 연결
       if (post.timestamp < a.createdAt - 60_000) continue;
       // 그 게시물에 이미 자동화가 있으면 게시물 규칙(모든 댓글 1개·키워드 중복·발송 방식 1개)을 지켜야 연결해요
@@ -203,6 +213,11 @@ export class Engine {
     );
   }
 
+  /** 본 DM을 이미 받았거나 보낼 예정인지 (정리된 기록까지) */
+  private gotMain(automationId: string, userId: string): boolean {
+    return archivedMain(this.db, automationId, userId) || this.hasDelivery(automationId, userId, "main", ["sent", "queued", "retrying"]);
+  }
+
   /** 지금 팔로우 여부를 확인하고 있는 (자동화|사람) */
   private checking = new Set<string>();
 
@@ -221,7 +236,7 @@ export class Engine {
     if (!a) return { skipped: "automation-deleted" };
     if (this.db.settings.dmPaused) return { skipped: "paused" };
     // 이미 본 DM을 받았거나 보낼 예정이면 다시 보내지 않아요
-    if (this.hasDelivery(a.id, userId, "main", ["sent", "queued", "retrying"])) return { follower: true, skipped: "already-sent" };
+    if (this.gotMain(a.id, userId)) return { follower: true, skipped: "already-sent" };
     if (this.db.pendingChecks.some((p) => p.automationId === a.id && p.userId === userId)) return { skipped: "checking" };
     // 버튼을 빠르게 두 번 눌러도 확인은 한 번만 (확인하는 동안 들어온 요청은 건너뛰어요)
     const key = `${a.id}|${userId}`;
@@ -233,7 +248,7 @@ export class Engine {
     } finally {
       this.checking.delete(key);
     }
-    if (this.hasDelivery(a.id, userId, "main", ["sent", "queued", "retrying"])) return { follower: true, skipped: "already-sent" };
+    if (this.gotMain(a.id, userId)) return { follower: true, skipped: "already-sent" };
     if (follower === null) {
       // 인스타그램 오류로 확인하지 못했어요 → 잠시 뒤 다시 확인 (비팔로워로 넘겨짚지 않아요)
       this.db.pendingChecks.push({ automationId: a.id, userId, username, attempts: 1, notBefore: this.now() + FOLLOW_CHECK_DELAY });
@@ -275,7 +290,7 @@ export class Engine {
       } finally {
         this.checking.delete(key);
       }
-      if (this.hasDelivery(a.id, p.userId, "main", ["sent", "queued", "retrying"])) continue;
+      if (this.gotMain(a.id, p.userId)) continue;
       if (follower !== null) {
         this.enqueueFollowResult(a, p.userId, p.username, follower);
         continue;
@@ -309,6 +324,11 @@ export class Engine {
   ): Promise<{ automationId?: string; skipped?: string }> {
     if (this.isOwn(userId, username)) return { skipped: "own" };
     if (!this.firstTime(eventId)) return { skipped: "duplicate" };
+    // "그만"·"수신거부" 같은 요청은 바로 받아들여요 (단체 DM 대상에서 빼고 보낼 예정이던 단체 DM도 취소)
+    if (isOptOut(msg.text ?? "")) {
+      this.optOut(userId);
+      return { skipped: "opt-out" };
+    }
     // 팬이 먼저 DM을 보냈어요 → 24시간 동안 이 팬에게 메시지를 보낼 수 있어요 (단체 DM 대상)
     this.touchContact(
       userId,
@@ -363,13 +383,35 @@ export class Engine {
   }
 
   /** 버튼 클릭 기록 후 원래 링크 반환 */
+  private clickSeen = new Map<string, number>();
+  /** 같은 DM의 같은 버튼을 1시간 안에 다시 누르면 링크는 열되 클릭은 다시 세지 않아요 */
+  private freshClick(deliveryId: string, buttonId: string): boolean {
+    const now = this.now();
+    const key = `${deliveryId}|${buttonId}`;
+    const last = this.clickSeen.get(key);
+    if (last !== undefined && now - last < CLICK_DEDUPE_MS) return false;
+    if (this.clickSeen.size >= 50_000) for (const [k, t] of this.clickSeen) if (now - t >= CLICK_DEDUPE_MS) this.clickSeen.delete(k);
+    if (this.clickSeen.size >= 50_000) this.clickSeen.clear();
+    this.clickSeen.set(key, now);
+    return true;
+  }
+
   recordClick(deliveryId: string, buttonId: string): string | null {
     const d = this.db.deliveries.find((x) => x.id === deliveryId);
-    if (!d) return null;
+    if (!d) {
+      // 보관 기간이 지나 정리한 DM — 누가 눌렀는지는 모르고 클릭 수만 세요
+      const old = archivedLink(this.db, deliveryId, buttonId);
+      if (!old?.url) return null;
+      if (!this.freshClick(deliveryId, buttonId)) return old.url;
+      this.db.clicks.push({ id: uid("clk"), automationId: old.automationId, buttonId, url: old.url, createdAt: this.now() });
+      this.store.changed();
+      return old.url;
+    }
     // 보낼 때 기록해 둔 링크가 우선 (자동화를 지우거나 고쳐도 동작)
     const a = this.db.automations.find((x) => x.id === d.automationId);
     const url = d.links?.[buttonId] ?? (a ? findButton(a, buttonId)?.url : undefined);
     if (!url) return null;
+    if (!this.freshClick(deliveryId, buttonId)) return url;
     this.db.clicks.push({
       id: uid("clk"),
       automationId: d.automationId,
@@ -409,6 +451,7 @@ export class Engine {
     // 이미 DM을 받은(또는 받을) 댓글과 사람은 빼요 — 취소·실패한 발송은 받은 걸로 치지 않아요
     const already = new Set(reached.filter((d) => d.commentId).map((d) => d.commentId!));
     const seenUsers = new Set<string>(reached.map((d) => d.userId));
+    for (const x of this.db.automations) if (x.postId === a.postId) for (const u of archivedFans(this.db, x.id)) seenUsers.add(u);
     const targets = [...comments]
       .sort((x, y) => x.createdAt - y.createdAt)
       .filter((c) => {
@@ -501,6 +544,23 @@ export class Engine {
       lastInboundKind: kind,
       firstSeenAt: c?.firstSeenAt ?? now,
     };
+    this.store.changed();
+  }
+
+  /** 수신 거부한 팬인지 */
+  optedOut(userId: string): boolean {
+    return Object.hasOwn(this.db.optOuts, userId);
+  }
+
+  private optOut(userId: string): void {
+    this.db.optOuts[userId] = this.now();
+    const ids = new Set(this.db.queue.filter((q) => q.kind === "broadcast" && q.userId === userId).map((q) => q.deliveryId));
+    this.db.queue = this.db.queue.filter((q) => !ids.has(q.deliveryId));
+    for (const d of this.db.deliveries)
+      if (ids.has(d.id)) {
+        d.status = "skipped";
+        d.error = "팬이 수신 거부해서 보내지 않았어요";
+      }
     this.store.changed();
   }
 
@@ -638,9 +698,26 @@ export class Engine {
 
   private sentInLastHour(kind: "dm" | "reply"): number {
     const since = this.now() - HOUR;
-    return this.db.deliveries.filter(
+    const sent = this.db.deliveries.filter(
       (d) => d.status === "sent" && (d.sentAt ?? 0) >= since && (kind === "reply" ? d.kind === "reply" : d.kind !== "reply"),
     ).length;
+    // 실패한 시도도 인스타그램을 호출한 거라 한도에 넣어요
+    this.failedAttempts = this.failedAttempts.filter((f) => f.at >= since);
+    return sent + this.failedAttempts.filter((f) => f.reply === (kind === "reply")).length;
+  }
+
+  /** 최근 1시간 동안 실패한 발송 시도 (재시작하면 비어요) */
+  private failedAttempts: { at: number; reply: boolean }[] = [];
+  /** 인스타그램이 막아서 DM을 쉬는 중이면 다시 보낼 시각 */
+  private holdUntil = 0;
+  private holdMs = 0;
+  private holdReason = "";
+
+  /** 발송을 잠시 쉬는 중인지 (화면 안내용) */
+  sendingHold(): { until: number; reason: string } | null {
+    const acc = this.db.account;
+    if (acc?.mode === "live" && acc.needsReauth) return { until: 0, reason: "인스타그램 연결이 끊겨 다시 연동할 때까지 보내지 않고 기다려요" };
+    return this.holdUntil > this.now() ? { until: this.holdUntil, reason: this.holdReason } : null;
   }
 
   /** 1초마다: 예약 발송 처리 → 대기열 발송 → 일괄 발송 완료 확인 */
@@ -689,6 +766,8 @@ export class Engine {
   }
 
   private async drainQueue(): Promise<void> {
+    // 연결이 끊겼거나 인스타그램이 막은 동안에는 보내지 않고 기다려요 (대기열은 그대로 남아요)
+    if (this.sendingHold()) return;
     const s = this.db.settings;
     const limit = s.rateLimitPerHour;
     let dmBudget = Math.max(0, limit - this.sentInLastHour("dm"));
@@ -701,12 +780,14 @@ export class Engine {
     // DM 고르게 나눠 보내기: 시간당 한도에 맞춰 DM 사이에 간격을 둬요
     const dmGapMs = s.dmSpread ? Math.floor(HOUR / Math.max(1, limit)) : 0;
     let dmAllowed = !dmGapMs || now - this.lastSentAt("dm") >= dmGapMs;
-    const paused = this.db.settings.dmPaused;
     // 한 번에 너무 몰리지 않게 틱마다 최대 20건
     let perTick = 20;
     for (const item of [...this.db.queue]) {
       if (perTick <= 0) break;
       if (item.notBefore > now) continue;
+      // 보내는 동안 멈추거나 취소했으면 남은 건 보내지 않아요
+      if (!this.db.queue.includes(item)) continue;
+      const paused = this.db.settings.dmPaused;
       const isReply = item.kind === "reply";
       const owner = this.db.automations.find((x) => x.id === item.automationId);
       if (isReply) {
@@ -738,11 +819,63 @@ export class Engine {
         dmBudget--;
         if (dmGapMs) dmAllowed = false;
       }
-      await this.sendItem(item);
+      if (await this.sendItem(item)) break;
     }
   }
 
-  private async sendItem(item: QueueItem): Promise<void> {
+  /**
+   * 발송 결과 반영. stop이면 이번 틱의 발송을 멈춰요.
+   * - 연결이 끊김: 다시 연동할 때까지 대기열에 그대로 두고, 시도 횟수도 세지 않아요
+   * - 인스타그램이 DM을 막음: DM을 잠시 모두 쉬고(15분→최대 1시간), 이 발송은 나중에 다시 보내요
+   * - 보내는 동안 취소됨: 실제로 나갔으면 "보냄", 아니면 "건너뜀"
+   */
+  private settle(item: QueueItem, log: DeliveryLog, result: SendResult, canRetry = true): { stop: boolean; sent: boolean } {
+    const db = this.db;
+    const queued = db.queue.includes(item);
+    const removeItem = () => {
+      db.queue = db.queue.filter((q) => q.id !== item.id);
+    };
+    if (result.ok) {
+      log.status = "sent";
+      log.sentAt = this.now();
+      log.messageId = result.messageId;
+      log.error = undefined;
+      removeItem();
+      this.holdMs = 0;
+      return { stop: false, sent: queued };
+    }
+    log.error = result.error;
+    if (result.recipient) log.recipientIssue = true;
+    if (!queued) {
+      log.status = "skipped";
+      return { stop: false, sent: false };
+    }
+    const reply = item.kind === "reply";
+    this.failedAttempts.push({ at: this.now(), reply });
+    if (result.authError) {
+      this.markNeedsReauth();
+      return { stop: true, sent: false };
+    }
+    if (result.risk) this.registerRisk(result.error);
+    if (result.risk && !reply) {
+      this.holdMs = Math.min(this.holdMs ? this.holdMs * 2 : HOLD_MIN, HOLD_MAX);
+      this.holdUntil = this.now() + this.holdMs;
+      this.holdReason = `${result.error} — ${Math.round(this.holdMs / MINUTE)}분 동안 DM을 쉬었다가 이어서 보내요`;
+      return { stop: true, sent: false };
+    }
+    item.attempts += 1;
+    if (result.retryable && item.attempts < MAX_ATTEMPTS && canRetry) {
+      log.status = "retrying";
+      item.notBefore = this.now() + Math.min(60_000 * 2 ** item.attempts, 30 * 60_000);
+    } else {
+      log.status = "failed";
+      removeItem();
+    }
+    return { stop: false, sent: false };
+  }
+
+  /** true면 이번 틱의 발송을 멈춰요 */
+  private async sendItem(item: QueueItem): Promise<boolean> {
     const db = this.db;
     const log = db.deliveries.find((d) => d.id === item.deliveryId);
     if (item.kind === "broadcast") return this.sendBroadcastItem(item, log);
@@ -754,7 +887,7 @@ export class Engine {
       removeItem();
       if (log) log.status = "skipped";
       this.store.changed();
-      return;
+      return false;
     }
     const gw = this.gateway();
     const { base, track } = this.opts.trackingBase();
@@ -781,35 +914,17 @@ export class Engine {
       result = { ok: false as const, error: `발송 오류: ${(e as Error).message}`, retryable: true };
     }
 
-    if (result.ok) {
-      log.status = "sent";
-      log.sentAt = this.now();
-      log.messageId = result.messageId;
-      log.error = undefined;
-      removeItem();
-      this.queueReply(a, item);
-    } else {
-      item.attempts += 1;
-      log.error = result.error;
-      if (result.recipient) log.recipientIssue = true;
-      if (result.risk) this.registerRisk(result.error);
-      if (result.authError) this.markNeedsReauth();
-      if (result.retryable && item.attempts < MAX_ATTEMPTS) {
-        log.status = "retrying";
-        item.notBefore = this.now() + Math.min(60_000 * 2 ** item.attempts, 30 * 60_000);
-      } else {
-        log.status = "failed";
-        removeItem();
-      }
-    }
+    const r = this.settle(item, log, result);
+    if (r.sent) this.queueReply(a, item);
     this.store.changed();
+    return r.stop;
   }
 
   /* ───────────── 단체 DM (24시간 안에 반응한 팬에게만) ───────────── */
 
   /** 단체 DM을 대기열에 넣어요 — 대상은 지금 24시간 안에 있는 팬만 */
   enqueueBroadcast(b: Broadcast, userIds: string[]): void {
-    for (const userId of userIds) {
+    for (const userId of userIds.filter((u) => !this.optedOut(u))) {
       const c = this.db.contacts[userId];
       const log: DeliveryLog = {
         id: uid("dl"),
@@ -840,7 +955,7 @@ export class Engine {
     this.store.changed();
   }
 
-  private async sendBroadcastItem(item: QueueItem, log: DeliveryLog | undefined): Promise<void> {
+  private async sendBroadcastItem(item: QueueItem, log: DeliveryLog | undefined): Promise<boolean> {
     const db = this.db;
     const removeItem = () => {
       db.queue = db.queue.filter((q) => q.id !== item.id);
@@ -850,15 +965,20 @@ export class Engine {
       removeItem();
       if (log) log.status = "skipped";
       this.store.changed();
-      return;
+      return false;
     }
-    // 보내기 직전에 한 번 더 — 24시간이 지났으면 인스타그램 규칙상 보낼 수 없어요
-    if (!this.inWindow(item.userId)) {
+    // 보내기 직전에 한 번 더 — 수신 거부했거나 24시간이 지났으면 보내지 않아요
+    const why = this.optedOut(item.userId)
+      ? "팬이 수신 거부해서 보내지 않았어요"
+      : !this.inWindow(item.userId)
+        ? "마지막 반응 뒤 24시간이 지나 보내지 않았어요 (인스타그램 규칙)"
+        : null;
+    if (why) {
       removeItem();
       log.status = "skipped";
-      log.error = "마지막 반응 뒤 24시간이 지나 보내지 않았어요 (인스타그램 규칙)";
+      log.error = why;
       this.store.changed();
-      return;
+      return false;
     }
     const { base, track } = this.opts.trackingBase();
     const link = makeLinkBuilder(base, track, this.opts.assetBase?.() ?? base);
@@ -873,26 +993,8 @@ export class Engine {
     } catch (e) {
       result = { ok: false as const, error: `발송 오류: ${(e as Error).message}`, retryable: true };
     }
-    if (result.ok) {
-      log.status = "sent";
-      log.sentAt = this.now();
-      log.messageId = result.messageId;
-      log.error = undefined;
-      removeItem();
-    } else {
-      item.attempts += 1;
-      log.error = result.error;
-      if (result.recipient) log.recipientIssue = true;
-      if (result.risk) this.registerRisk(result.error);
-      if (result.authError) this.markNeedsReauth();
-      if (result.retryable && item.attempts < MAX_ATTEMPTS && this.inWindow(item.userId)) {
-        log.status = "retrying";
-        item.notBefore = this.now() + Math.min(60_000 * 2 ** item.attempts, 30 * 60_000);
-      } else {
-        log.status = "failed";
-        removeItem();
-      }
-    }
+    const r = this.settle(item, log, result, this.inWindow(item.userId));
     this.store.changed();
+    return r.stop;
   }
 }

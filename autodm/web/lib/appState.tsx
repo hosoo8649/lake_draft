@@ -6,7 +6,15 @@ export interface AppStateData {
   account: AccountPublic;
   settings: Settings;
   liveAvailable: boolean;
+  /** 새 Meta 앱의 통합 로그인(페이스북 로그인 창) 방식인지 */
+  unifiedLogin?: boolean;
   publicBaseUrl: string;
+  /** 공개 주소가 서버 .env(PUBLIC_BASE_URL)로 정해져 있는지 */
+  publicBaseFromEnv?: boolean;
+  /** 인스타그램이 막았거나 연결이 끊겨 발송을 쉬는 중 */
+  sendingHold?: { until: number; reason: string } | null;
+  /** 수신 거부한 팬 수 */
+  optOutCount?: number;
   webhookUrl: string;
   redirectUri: string;
   /** AI 문구 변형을 쓸 수 있는지 (ANTHROPIC_API_KEY) */

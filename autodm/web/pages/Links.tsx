@@ -53,8 +53,12 @@ export function LinksPage() {
       }))
     )
       return;
-    await api(`/links/${l.id}`, { method: "DELETE" });
-    void reload();
+    try {
+      await api(`/links/${l.id}`, { method: "DELETE" });
+      void reload();
+    } catch (e) {
+      onError(e);
+    }
   };
 
   const urlValid = isValidUrl(normalizeUrl(edit?.url ?? ""));

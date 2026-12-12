@@ -10,6 +10,7 @@ import {
 import { HStack, Icon, PrefixIcon, Text, VStack } from "@seed-design/react";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { Callout } from "seed-design/ui/callout";
 import { ActionButton } from "seed-design/ui/action-button";
 import { Badge } from "seed-design/ui/badge";
 import { List, ListButtonItem, ListDivider } from "seed-design/ui/list";
@@ -23,7 +24,7 @@ import { RiskBanner } from "../components/RiskNotice";
 import { TOUR_KEY, Tour } from "../components/Tour";
 import { TrendChart } from "../components/TrendChart";
 import { EmptyState, Loading, PageHeader, PostThumb, Section, StatTile, StatusBadge } from "../components/ui";
-import { api, useApi } from "../lib/api";
+import { api, refreshLive, useApi } from "../lib/api";
 import { useAppState } from "../lib/appState";
 import { SEND_MODE_LABEL, fmtDateTime, fmtNumber, fmtRelative, postTitle, triggerSummary } from "../lib/format";
 
@@ -42,6 +43,7 @@ export function useAutomationActions() {
     toggle: async (a: AutomationView, enabled: boolean) => {
       try {
         await api(`/automations/${a.id}`, { method: "PATCH", body: { enabled } });
+        refreshLive();
         toast(enabled ? "자동화를 켰어요. 이제 댓글이 달리면 DM을 보내요" : "자동화를 껐어요. 다시 켜기 전까지 DM을 보내지 않아요", enabled ? "positive" : "default");
       } catch (e) {
         onError(e);
@@ -202,7 +204,7 @@ export function HomePage() {
             tone="critical"
             variant="solid"
             title="인스타그램 연결이 끊겼어요"
-            description="다시 연동해도 자동화와 데이터는 그대로예요."
+            description="같은 계정으로 다시 연동하면 자동화와 데이터는 그대로예요. 그동안 보낼 DM은 지우지 않고 기다려요."
             suffix={<PageBannerButton onClick={() => nav("/connect")}>다시 연동</PageBannerButton>}
           />
         )}
@@ -224,6 +226,9 @@ export function HomePage() {
           />
         )}
 
+        {state.sendingHold && !acc.needsReauth && (
+          <Callout tone="warning" title="DM 발송을 잠시 쉬고 있어요" description={state.sendingHold.reason} />
+        )}
         <RiskBanner />
 
         <div className="grid-4">
@@ -240,7 +245,7 @@ export function HomePage() {
               { icon: <IconBookmarkLine />, title: "내 템플릿", desc: data.templateCount ? `${data.templateCount}개 저장됨` : "자주 쓰는 DM 저장하기", to: "/templates" },
               { icon: <IconMegaphoneLine />, title: "단체 DM", desc: "24시간 안에 반응한 팬에게 한 번에 보내기", to: "/broadcasts" },
               { icon: <IconTrophyLine />, title: "댓글 추첨", desc: "이벤트 댓글에서 당첨자 뽑기", to: "/draws" },
-              { icon: <IconQuestionmarkCircleLine />, title: "DM이 안 가요?", desc: "원인과 해결 방법", to: "/help" },
+              { icon: <IconQuestionmarkCircleLine />, title: "DM이 안 가요?", desc: "원인과 해결 방법", to: "/help?tab=dm" },
             ].map((c, i) => (
               <Fragment key={c.to}>
                 {i > 0 && <ListDivider />}

@@ -1,5 +1,6 @@
 import { IconDot3VerticalLine } from "@karrotmarket/react-monochrome-icon";
 import { HStack, Icon, Text, VStack } from "@seed-design/react";
+import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { ActionButton } from "seed-design/ui/action-button";
 import { Badge } from "seed-design/ui/badge";
@@ -29,7 +30,7 @@ import {
   StatTile,
   StatusBadge,
 } from "../components/ui";
-import { api, useApi } from "../lib/api";
+import { api, refreshLive, useApi } from "../lib/api";
 import { useAppState } from "../lib/appState";
 import {
   SEND_MODE_LABEL,
@@ -91,8 +92,11 @@ export function AutomationDetailPage() {
   const toast = useToast();
   const onError = useErrorToast();
   const confirm = useConfirm();
+  // DM 공유·코드 스위치를 저장하는 동안 잠가요 (연달아 누르면 앞의 변경이 덮이지 않게)
+  const [savingExtra, setSavingExtra] = useState(false);
 
-  if (error)
+  // 일시 오류(서버 재시작·로그인 만료)로 이미 불러온 화면을 지우지 않아요 — 정말 없는 자동화일 때만
+  if ((error && error.status === 404) || (error && !data))
     return (
       <div className="page page--narrow">
         <PageHeader
@@ -135,13 +139,18 @@ export function AutomationDetailPage() {
       if (!ok) return;
     }
     try {
+      setSavingExtra(true);
       await api(`/automations/${a.id}`, {
         method: "PATCH",
         body: { extras: { ...a.extras, ...patch } },
       });
+      await reload();
+      refreshLive();
       toast("저장했어요", "positive");
     } catch (e) {
       onError(e);
+    } finally {
+      setSavingExtra(false);
     }
   };
 
@@ -358,7 +367,7 @@ export function AutomationDetailPage() {
                     <button
                       type="button"
                       className="link-row"
-                      onClick={() => nav("/help")}
+                      onClick={() => nav("/help?tab=dm")}
                     >
                       원인과 해결 방법 보기 →
                     </button>
@@ -432,7 +441,7 @@ export function AutomationDetailPage() {
                       : "게시물에 연결된 뒤에 동작해요"
                   }
                   checked={a.extras.shareReply}
-                  disabled={sending}
+                  disabled={sending || savingExtra}
                   onCheckedChange={(v) => setExtra({ shareReply: v })}
                   suffix={<Switchmark />}
                 />
@@ -441,7 +450,7 @@ export function AutomationDetailPage() {
                   title="DM 코드에도 답하기"
                   detail="팬이 4자리 코드를 DM으로 보내면 같은 DM을 보내요"
                   checked={a.extras.codeReply}
-                  disabled={sending}
+                  disabled={sending || savingExtra}
                   onCheckedChange={(v) => setExtra({ codeReply: v })}
                   suffix={<Switchmark />}
                 />
@@ -493,7 +502,7 @@ export function AutomationDetailPage() {
 
           <Section
             title="최근 발송 기록"
-            description="최근 50건 · 이미 보낸 기록은 자동화를 지워도 남아요"
+            description="최근 50건 · 보관 기간(설정 › 기록 보관)이 지나면 합계만 남아요"
             flat
           >
             {data.recent.length === 0 ? (

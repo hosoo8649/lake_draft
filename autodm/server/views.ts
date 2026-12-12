@@ -8,6 +8,7 @@ import type {
   DailyPoint,
   HomeSummary,
 } from "../shared/types";
+import { archivedRead, archivedStats, archivedTotals } from "./retention";
 import type { AccountPrivate, Store } from "./store";
 
 export function publicAccount(acc: AccountPrivate | null): AccountPublic {
@@ -52,11 +53,13 @@ export function automationStats(store: Store, id: string, now = Date.now()) {
   const ds = store.db.deliveries.filter((d) => d.automationId === id && d.kind !== "reply");
   const sent = ds.filter((d) => d.status === "sent");
   // 읽음은 사람 기준 (한 사람이 여러 번 열어도 1)
-  const readers = new Set(sent.filter((d) => d.readAt).map((d) => d.userId));
+  const readers = new Set(sent.filter((d) => d.readAt && !archivedRead(store.db, id, d.userId)).map((d) => d.userId));
   const clicks = store.db.clicks.filter((c) => c.automationId === id).length;
+  // 보관 기간이 지나 정리한 기록은 합계로 더해요
+  const old = archivedStats(store.db, id);
   const mine = store.db.queue.filter((q) => q.automationId === id && q.kind !== "reply");
   const queued = mine.filter((q) => q.notBefore <= now).length;
-  return { sent: sent.length, read: readers.size, clicks, queued, held: mine.length - queued };
+  return { sent: sent.length + old.sent, read: readers.size + old.read, clicks: clicks + old.clicks, queued, held: mine.length - queued };
 }
 
 export function toView(store: Store, a: Automation): AutomationView {
@@ -77,8 +80,13 @@ function ymd(ts: number): string {
 export function homeSummary(store: Store, now = Date.now()): HomeSummary {
   const db = store.db;
   const dms = db.deliveries.filter((d) => d.kind !== "reply" && d.status === "sent");
-  const readers = new Set(dms.filter((d) => d.readAt).map((d) => `${d.automationId}:${d.userId}`));
-  const clicks = db.clicks.length;
+  const readers = new Set(
+    dms.filter((d) => d.readAt && !archivedRead(db, d.automationId, d.userId)).map((d) => `${d.automationId}:${d.userId}`),
+  );
+  // 보관 기간이 지나 정리한 기록은 합계로 더해요
+  const old = archivedTotals(db);
+  const sent = dms.length + old.sent;
+  const clicks = db.clicks.length + old.clicks;
   const last7: DailyPoint[] = [];
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
@@ -94,10 +102,10 @@ export function homeSummary(store: Store, now = Date.now()): HomeSummary {
   const views = db.automations.map((a) => automationStatus(store, a));
   return {
     totals: {
-      sent: dms.length,
-      read: readers.size,
+      sent,
+      read: readers.size + old.read,
       clicks,
-      ctr: dms.length ? Math.round((clicks / dms.length) * 1000) / 10 : 0,
+      ctr: sent ? Math.round((clicks / sent) * 1000) / 10 : 0,
       automations: db.automations.length,
       running: views.filter((s) => s === "running" || s === "scheduled" || s === "sending" || s === "waiting").length,
     },

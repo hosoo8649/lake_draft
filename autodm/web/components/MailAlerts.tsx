@@ -176,7 +176,7 @@ function AccountForm(props: {
             value={pass}
             onChange={setPass}
             error={passError ?? undefined}
-            description={passError ? undefined : "이 PC의 캐롤DM 데이터 파일에만 저장되고 화면에는 다시 보이지 않아요"}
+            description={passError ? undefined : "캐롤DM 서버의 데이터 파일에만 저장되고 화면에는 다시 보이지 않아요"}
           />
           <TextInput
             label="받는 주소 (선택)"

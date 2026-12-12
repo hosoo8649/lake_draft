@@ -25,6 +25,7 @@ function hostnameOf(v: string | undefined): string | null {
 
 /** 이 PC에서 직접 연 요청인지 */
 export function isLocalRequest(req: Request): boolean {
+  if (!config.localBypass) return false;
   const ra = req.socket.remoteAddress ?? "";
   const loopback = ra === "127.0.0.1" || ra === "::1" || ra === "::ffff:127.0.0.1";
   if (!loopback) return false;
@@ -37,6 +38,16 @@ export function isLocalRequest(req: Request): boolean {
     if (o && !LOCAL_HOSTS.has(o)) return false;
   }
   return true;
+}
+
+/**
+ * 비밀번호 시도 횟수를 세는 기준 주소.
+ * 프록시(Caddy·cloudflared)는 X-Forwarded-For 끝에 실제 접속 주소를 붙여요 → 맨 끝 값을 써요.
+ * 앞쪽 값이나 CF-Connecting-IP는 접속하는 사람이 마음대로 넣을 수 있어서 믿지 않아요.
+ */
+function clientIp(req: Request): string {
+  const xff = String(req.headers["x-forwarded-for"] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return xff.at(-1) ?? req.socket.remoteAddress ?? "";
 }
 
 function ensureSecrets(store: Store): { password: string; secret: string; fromEnv: boolean } {
@@ -97,22 +108,26 @@ export function createAuth(store: Store) {
     res.status(401).send("로그인이 필요해요. 캐롤DM 화면에서 관리자 비밀번호로 로그인한 뒤 다시 시도해 주세요.");
   };
 
-  // 전체 실패 횟수 (주소 헤더를 바꿔 가며 시도해도 막히도록)
+  // 전체 실패 횟수 — 많으면 모든 시도를 천천히 받아요 (막아 버리면 남이 관리자를 못 들어오게 만들 수 있어요)
   let globalFails: number[] = [];
-  const login = (req: Request, res: Response) => {
-    const ip = String(req.headers["cf-connecting-ip"] ?? req.headers["x-forwarded-for"] ?? req.socket.remoteAddress ?? "");
+  const login = async (req: Request, res: Response) => {
+    const ip = clientIp(req);
     const now = Date.now();
     for (const [k, v] of attempts) if (v.until <= now) attempts.delete(k);
     globalFails = globalFails.filter((t) => t > now - 60_000);
     const a = attempts.get(ip);
-    if ((a && a.n >= 5) || globalFails.length >= 20) {
-      res.status(429).json({ error: "잠시 뒤 다시 시도해 주세요", details: ["비밀번호를 여러 번 틀렸어요. 1분 뒤 다시 시도해 주세요"] });
+    if (a && a.n >= 5 && a.until > now) {
+      res.status(429).json({ error: "잠시 뒤 다시 시도해 주세요", details: ["비밀번호를 여러 번 틀렸어요. 잠시 뒤 다시 시도해 주세요"] });
       return;
     }
+    if (globalFails.length >= 20) await new Promise((r) => setTimeout(r, 2000));
     const { password, secret } = ensureSecrets(store);
     const given = String((req.body as { password?: string })?.password ?? "");
     if (!safeEqual(given, password)) {
-      if (attempts.size < 10_000) attempts.set(ip, { n: (a?.n ?? 0) + 1, until: now + 60_000 });
+      // 같은 곳에서 계속 틀리면 기다리는 시간이 1분 → 2분 → … 최대 1시간으로 늘어요
+      const n = (a?.n ?? 0) + 1;
+      const wait = n >= 5 ? Math.min(60_000 * 2 ** (n - 5), 3_600_000) : 60_000;
+      if (attempts.size < 10_000) attempts.set(ip, { n, until: now + wait });
       globalFails.push(now);
       res.status(401).json({ error: "비밀번호가 맞지 않아요", details: ["비밀번호가 맞지 않아요"] });
       return;

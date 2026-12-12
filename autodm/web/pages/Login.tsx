@@ -5,7 +5,7 @@ import { Callout } from "seed-design/ui/callout";
 import { TextInput } from "../components/fields";
 import { ApiError, api } from "../lib/api";
 
-/** 터널·다른 기기에서 관리 화면을 열었을 때 */
+/** 캐롤DM 주소·다른 기기에서 관리 화면을 열었을 때 */
 export function LoginPage() {
   const [pw, setPw] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,7 +30,7 @@ export function LoginPage() {
           캐롤DM 관리자 로그인
         </Text>
         <Text as="p" textStyle="t4Regular" color="fg.neutralMuted" style={{ marginTop: 8 }}>
-          이 PC가 아닌 곳(터널 주소·다른 기기)에서 열었어요. 관리자 비밀번호를 넣어 주세요.
+          관리자 비밀번호를 넣어 주세요.
         </Text>
       </div>
       <VStack gap="x4" className="card" style={{ maxWidth: 420, margin: "0 auto" }}>
@@ -40,7 +40,7 @@ export function LoginPage() {
         </ActionButton>
         <Callout
           tone="neutral"
-          description="비밀번호는 서버를 켤 때 콘솔에 보이고, 이 PC에서 연 화면의 설정 › 관리자 비밀번호에서도 볼 수 있어요. .env의 ADMIN_PASSWORD로 직접 정할 수도 있어요."
+          description="서버에 설치했다면 .env(서버는 /etc/caroldm/caroldm.env)의 ADMIN_PASSWORD예요. PC에서 켰다면 켤 때 터미널에 보이고, 그 PC의 설정 › 관리자 비밀번호에서도 볼 수 있어요."
         />
       </VStack>
     </div>

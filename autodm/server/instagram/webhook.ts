@@ -44,14 +44,27 @@ export interface WebhookPayload {
   entry?: { id?: string; time?: number; changes?: CommentChange[]; messaging?: MessagingEvent[] }[];
 }
 
+const warned = new Set<string>();
+function warnOtherAccount(id: string) {
+  if (warned.has(id)) return;
+  warned.add(id);
+  console.warn(`[webhook] 연동한 계정이 아닌 인스타그램 계정(${id})의 이벤트라 처리하지 않았어요`);
+}
+
 /** 인스타그램 웹훅 → 엔진 이벤트 */
 export async function dispatchWebhook(
   payload: WebhookPayload,
   engine: Engine,
   resolveUsername: (userId: string) => Promise<string>,
+  /** 연동한 인스타그램 계정 — 다른 계정(예전에 연동했던 계정 등)의 이벤트는 처리하지 않아요 */
+  accountId?: string,
 ): Promise<number> {
   let handled = 0;
   for (const entry of payload.entry ?? []) {
+    if (accountId && entry.id && entry.id !== accountId) {
+      warnOtherAccount(entry.id);
+      continue;
+    }
     for (const ch of entry.changes ?? []) {
       if ((ch.field === "comments" || ch.field === "live_comments") && ch.value?.media?.id && ch.value.from) {
         await engine.handleComment({

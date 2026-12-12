@@ -435,6 +435,8 @@ button {
 
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* 긴 주소가 좁은 화면에서 넘치지 않게 */
+  overflow-wrap: anywhere;
 }
 
 .code-chip {

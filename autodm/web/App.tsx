@@ -175,7 +175,7 @@ function OfflineScreen({ onRetry }: { onRetry: () => void }) {
       <EmptyState
         emoji="🔌"
         title="캐롤DM 서버에 연결할 수 없어요"
-        description="PC에서 캐롤DM이 켜져 있는지 확인해 주세요. 휴대폰에서 터널 주소로 열었다면 PC가 절전 모드가 아닌지도 확인해 주세요. 연결되면 저절로 열려요."
+        description="캐롤DM 서버가 켜져 있는지, 접속한 주소가 맞는지 확인해 주세요. PC에서 돌리고 있다면 PC가 절전 모드가 아닌지도 확인해 주세요. 연결되면 저절로 열려요."
         action={{ label: "다시 시도", onClick: onRetry }}
       />
     </div>
